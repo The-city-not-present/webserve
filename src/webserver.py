@@ -270,7 +270,7 @@ endpoints should be a dict:
 
                     if response.body is None:
                         response.body = b''
-                    if not response.is_binary:
+                    elif not response.is_binary:
                         response.body = response.body.encode(body_encoding)
 
                     self.send_response(response.status_code)
