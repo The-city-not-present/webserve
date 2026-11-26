@@ -1,4 +1,23 @@
 
+"""webserve — a small self-written HTTP server (a thin wrapper around Python's
+`http.server`; no Flask/Django).
+
+The engine is organized into three nested layers 1. **Server**, 2. **Connection**, 3. **Request**.
+
+What you need: 1. pass config, assign endpoints and call .run() on server object, 2. wait when handlers
+are called, for every received request matching some of the endpoints.
+
+Handlers (that's what you have passed as a dict with endpoints) are callables, that take an instance of 
+BaseHTTPRequestHandler as an input argument and config object that was used to create the server object,
+and should return an object of pre-defined "WebResponse" format, or following a similar contract
+(not necessarily an exact descendant of the "WebResponse" class defined in `common_defs`).
+
+A handler can also raise the `HTTP404` or `HTTP403` exceptions (defined in `common_defs`, imported here)
+as an alternative way to return an HTTP 404 or 403 response.
+
+The "connection" is an abstraction to retain some objects between requests within the same TCP connection.
+"""
+
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from urllib.parse import urlparse # for finding handler for the endpoint - we need to know path
 
@@ -54,6 +73,11 @@ default_body_encoding = 'utf-8'
 
 class Webserver:
     """Usage:
+1. set base properties in the config object - http port, host, protocol (multithreaded mode and logging are constructor args, not config keys)
+2. assign handlers per endpoint, as a dict (keys are either strings or regexs)
+3. call run()
+
+Example:
 if not config.get('http_host'):
     config['http_host'] = 'localhost'
 if not config.get('http_port'):
@@ -79,7 +103,7 @@ endpoints should be a dict:
   
   Handler will get called on any http method - GET, POST, HEAD, PATCH, DELETE, PUT, FOO, BAR... Check .method attribute and return http 405 if it's not GET, or not what you support
 
-  From endpoint handler, you can also raise HTTP403 or HTTP 404 - proper status code will be set.
+  From endpoint handler, you can also raise HTTP403 or HTTP404 (classes imported from `common_defs`) - proper status code will be set.
 
   Or, you can do all outputs to the instance of BaseHTTPRequestHandler you received directly, and return WebResponse with is_done=True flag.
 
@@ -89,6 +113,54 @@ endpoints should be a dict:
   - `events` (a WebserveEvents): subscribe `listener(event_name, payload)` to
     receive `webserver_start`, `webserver_stop`, `request`, and `error` events,
     and implement the logging on the caller side.
+  - `.server` (property): the native `HTTPServer`/`ThreadingHTTPServer`
+    instance once `run()` has built it (`None` before that).
+
+Layer 1: Server — life cycle, inputs, outcome
+---------------------------------------------
+
+Life cycle
+----------
+1. Constructed once by the caller with a `config` dict plus `is_threading` and
+   `logging_enabled` constructor flags (these are NOT config keys).
+   "config" stores: 1. basic server properties - port, host, protocol, etc;
+   2. everything else that is passed through to endpoint handlers.
+2. `assign_handlers(endpoints)` registers the route table (callable once or
+   several times; later entries are merged over earlier ones).
+3. `run()` parses the port, builds the `HTTPServer` (or `ThreadingHTTPServer`),
+   binds `(bind_host, port)`, emits `webserver_start`, and blocks in
+   `serve_forever()` until stopped.
+4. On stop: `KeyboardInterrupt` (Ctrl+C) is caught, `webserver_stop` is
+   emitted, and `server_close()` releases the socket. The native server is
+   also exposed via `.server`, so the caller can stop it programmatically
+   from another thread with `webserver.server.shutdown()` (there is no
+   dedicated `stop()` method).
+
+Input / prerequisites
+---------------------
+Required before `run()` can start:
+- `config['http_host']` — bind address (e.g. `'localhost'`).
+- `config['http_port']` — port; parsed with `int()` in `run()` (a
+  non-numeric value raises `WebserveInternalError`).
+- `is_threading` (constructor arg, default `True`) — `True` selects
+  `ThreadingHTTPServer` (one thread per connection, `daemon_threads=True`);
+  `False` selects the single-threaded `HTTPServer`. This is a boolean switch
+  only — there is no thread-count knob.
+- `logging_enabled` (constructor arg, default `True`) — `False` disables the
+  built-in console logger so webserve only emits events.
+- `endpoints` — the route table, registered via `assign_handlers()`.
+
+Also passed through (not required by the server itself):
+- the whole `config` dict is forwarded to every endpoint handler as the
+  `config=` keyword, so handlers can read app-level settings. (Planned:
+  exclude this and pass only what handlers actually need.)
+
+Expected outcome
+----------------
+A bound, running server that serves requests until stopped. Lifecycle
+(`webserver_start` / `webserver_stop`), per-request (`request`) and `error`
+events are emitted on `self.events` for the caller to log (see
+`logging_enabled`).
 """
 
     def __init__(self, config, is_threading: bool = True, logging_enabled: bool = True):
@@ -151,6 +223,45 @@ endpoints should be a dict:
 
 
         class HandlerRequestData:
+            """Layer 3: Request — the per-request scope of a single HTTP request.
+
+            Lives on the connection handler as `Handler._request`. The object
+            itself is created once per *connection* (in `Handler.__init__`); only
+            its per-request fields are cycled, which is what makes it the
+            "request" layer.
+
+            Life cycle
+            ----------
+            1. Created in `Handler.__init__` with `file = HTTPBodyMissingReader()`
+               and `request_id = None` — i.e. "no request is active yet".
+            2. Entered via `with self._request:` at the start of each request:
+               `__enter__` assigns a fresh `request_id` (uuid4) and builds the
+               body reader from the request headers.
+            3. Exited when the request finishes (normally or via exception —
+               `__exit__` returns `None` so exceptions propagate): `file` is
+               reset to `HTTPBodyMissingReader()` and `request_id` to `None`.
+
+            Input / prerequisites
+            ---------------------
+            - A live `BaseHTTPRequestHandler` (`_net_request_handler`) whose
+              request line and headers are already parsed, so
+              `_create_request_body()` can read `Transfer-Encoding` and
+              `Content-Length`.
+            - The request body transfer mode selects the reader:
+                `Transfer-Encoding: chunked` -> `HTTPBodyChunkedReader`
+                `Content-Length: N`            -> `HTTPBodyLimitedReader`
+                neither                         -> `HTTPBodyEmptyReader`
+              (`HTTPBodyMissingReader` is the "inactive" sentinel used outside
+              the `with` block; it is never returned by `_create_request_body()`.)
+
+            Expected outcome
+            -----------------
+            During the `with` block, `Handler.request_body` returns a reader that
+            exposes a uniform `.read()` over the request body, whatever its
+            transfer encoding. Outside the block, `.read()` raises a loud error,
+            so a handler that reads the body after its request is a clear bug
+            instead of silently reading the next request's bytes.
+            """
 
             request_id: str | None = None
             file: FileLikeObject
@@ -187,28 +298,84 @@ endpoints should be a dict:
 
         
         class Handler(BaseHTTPRequestHandler):
+            """Layer 2: Connection — one accepted TCP connection.
 
-            protocol_version = "HTTP/1.1"
+            This is part of the internal implementation, not used by the user directly.
+            The user controls: 1. the `config` passed to the server, plus its constructor
+            flags and methods (e.g. `logging_enabled`, stopping via `.server.shutdown()`);
+            2. the per-request handlers (the endpoint table).
 
-            handler_id: str
+            A `BaseHTTPRequestHandler` subclass. `socketserver` instantiates it
+            once per accepted socket (never directly by the caller) and calls
+            `handle()`; `http.server`'s `handle()` loops over
+            `handle_one_request()` while `close_connection` is false, so a single
+            instance serves one or more HTTP/1.1 requests (keep-alive).
+
+            Life cycle
+            ----------
+            1. Constructed by `socketserver` when a connection is accepted.
+               `__init__` assigns a `handler_id` and creates the per-request
+               scope `_request = HandlerRequestData(self)` *before* the parent
+               `BaseHTTPRequestHandler.__init__` parses the first request line
+               and headers.
+            2. For each HTTP request on the connection, `handle_request()` runs
+               (dispatched via `__getattr__`, which maps any `do_*` method to
+               `handle_request`).
+            3. Torn down by `socketserver` when the connection closes.
+
+            Input / prerequisites
+            ---------------------
+            - The parent `HTTPServer` supplies the socket; after
+              `super().__init__`, the request line, headers and `rfile`/`wfile`
+              are available.
+            - Captured from the enclosing `_get_handler()` scope: `server` (the
+              `Webserver`, providing `config`, events and logging) and `endpoints`
+              (the route table).
+            - `protocol_version = "HTTP/1.1"` enables keep-alive.
+
+            Expected outcome
+            -----------------
+            For each request on the connection: find the matching endpoint, run
+            it inside the `with self._request:` scope, and write the response
+            (see `handle_request`). Emits a `request` event per request and an
+            `error` event on failure.
+            """
+
+            protocol_version = "HTTP/1.1" # super important, otherwise chunked encoding is not handled properly in modern browsers
+
+            handler_id: str  # not used but can be used to separate requests - just part of design
             _request_body = None
 
-
-
             def __init__(self,*args,**argv):
-                self.handler_id = uuid.uuid4()
+                self.handler_id = uuid.uuid4() # not used but can be used to separate requests - just part of design
                 self._request = HandlerRequestData(self)
                 super().__init__(*args,**argv)
-
-
 
             @property
             def request_body(self):
                 return self._request.file
 
-
-
             def handle_request(self):
+                """Handle one HTTP request on this connection.
+
+                Per-request flow
+                ----------------
+                1. Match the request path against `endpoints`; if nothing
+                   matches, raise `HTTP404`.
+                2. Enter `with self._request:` to activate the request scope and
+                   call the matching endpoint renderer with
+                   `(self, config=server.config)`.
+                3. Send the returned `WebResponse` in one of three modes:
+                   - `is_done`  — the renderer already wrote headers and body;
+                     nothing more is sent.
+                   - `is_stream` — chunked `Transfer-Encoding`, no length known
+                     up front, body iterated via `as_chunks()`.
+                   - default    — `Content-Length` set from the (encoded) body;
+                     text or binary via `is_binary` / `body_text_encoding`.
+                4. On `HTTP404`/`HTTP403`, send the corresponding status (using
+                   a registered status-code renderer if one exists); on any
+                   other exception, send 503 and report the error.
+                """
 
                 def make_raise_err_404_not_found(path):
                     def err(*_args,**_argv):
@@ -227,10 +394,15 @@ endpoints should be a dict:
                         response: WebResponse = WebResponse.from_existing(renderer(self, config=server.config))
 
                     if response.is_done:
-                        # if all necessary headers and body were already sent - the renderer receives the handler instance and can send what is needed directly
+                        # if all necessary headers and body were already sent within the
+                        # user-defined handler, stored in endpoints dict - the renderer
+                        # receives the handler instance and can send what is needed directly
                         return
 
-                    if response.is_stream:
+                    elif response.is_stream:
+                        # support for "streamed" mode, implemented as chunked-encoding; 
+                        # unlike "limited", does not set content-length, and implements certain
+                        # protocol for specifying chunk lengths
                         body_encoding = response.body_text_encoding or default_body_encoding
                         self.send_response(response.status_code)
                         if not response.has_header('Cache-control'):
@@ -260,31 +432,33 @@ endpoints should be a dict:
                         self.wfile.flush()
                         return
 
-                    body_encoding = response.body_text_encoding or default_body_encoding
+                    else:
+                        # ok, not "streamed" - it means "limited" - we normally set content-length
+                        body_encoding = response.body_text_encoding or default_body_encoding
 
-                    if not response.content_type:
-                        response.content_type = 'text/html'
+                        if not response.content_type:
+                            response.content_type = 'text/html'
 
-                    if not response.status_code:
-                        response.status_code = 200
+                        if not response.status_code:
+                            response.status_code = 200
 
-                    if response.body is None:
-                        response.body = b''
-                    elif not response.is_binary:
-                        response.body = response.body.encode(body_encoding)
+                        if response.body is None:
+                            response.body = b''
+                        elif not response.is_binary:
+                            response.body = response.body.encode(body_encoding)
 
-                    self.send_response(response.status_code)
-                    for header_name, header_value in response.headers:
-                        self.send_header(header_name, header_value)
-                    if not response.has_header('Content-type'):
-                        if response.is_binary:
-                            self.send_header(f"Content-type", f"{response.content_type}")
-                        else:
-                            self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
-                    self.send_header('Content-length',str(len(response.body)))
-                    self.end_headers()
-                    if send_body:
-                        self.wfile.write(response.body)
+                        self.send_response(response.status_code)
+                        for header_name, header_value in response.headers:
+                            self.send_header(header_name, header_value)
+                        if not response.has_header('Content-type'):
+                            if response.is_binary:
+                                self.send_header(f"Content-type", f"{response.content_type}")
+                            else:
+                                self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
+                        self.send_header('Content-length',str(len(response.body)))
+                        self.end_headers()
+                        if send_body:
+                            self.wfile.write(response.body)
 
                 except (HTTP404,HTTP403) as e:
                     statuscode = 503
