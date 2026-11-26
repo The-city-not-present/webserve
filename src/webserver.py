@@ -7,10 +7,13 @@ The engine is organized into three nested layers 1. **Server**, 2. **Connection*
 What you need: 1. pass config, assign endpoints and call .run() on server object, 2. wait when handlers
 are called, for every received request matching some of the endpoints.
 
-Handlers (that's what you have passed as a dict with endpoints) are callables, that take an instance of 
-BaseHTTPRequestHandler as an input argument and config object that was used to create the server object,
+Handlers (that's what you have passed as a dict with endpoints) are callables that take a single
+argument - an instance of BaseHTTPRequestHandler -
 and should return an object of pre-defined "WebResponse" format, or following a similar contract
 (not necessarily an exact descendant of the "WebResponse" class defined in `common_defs`).
+
+webserve does NOT pass the app config to handlers. If a handler needs app-level settings, bind
+them with functools.partial before assigning (e.g. partial(handler, config=app_config)).
 
 A handler can also raise the `HTTP404` or `HTTP403` exceptions (defined in `common_defs`, imported here)
 as an alternative way to return an HTTP 404 or 403 response.
@@ -93,13 +96,16 @@ server.assign_handlers(endpoints)
 server.run()
 
 endpoints should be a dict:
-- as key, use exact patterns (str), or re.compile regexs
+- as key, use exact patterns (str), or re.compile regexes
 - as values, use handler functions:
-    that accept
-      1. an instance of BaseHTTPRequestHandler enriched with request_body property (that suports .read() - can be used as file-like object)
-      2. and a "config" object with global app config that you can have passed to Webserver constructor when creating server instance object
+    that accept a single argument:
+      1. an instance of BaseHTTPRequestHandler enriched with a request_body property (that supports .read() - can be used as file-like object)
     and should return
       an instance of WebResponse (or compatible, per protocol) - with headers, status_code, body, and some flags
+
+  To give handlers app-level settings, bind them with functools.partial before
+  assigning (e.g. `partial(handler, config=app_config)`), so each handler keeps
+  its own signature and webserve stays unaware of the app config.
   
   Handler will get called on any http method - GET, POST, HEAD, PATCH, DELETE, PUT, FOO, BAR... Check .method attribute and return http 405 if it's not GET, or not what you support
 
@@ -123,8 +129,8 @@ Life cycle
 ----------
 1. Constructed once by the caller with a `config` dict plus `is_threading` and
    `logging_enabled` constructor flags (these are NOT config keys).
-   "config" stores: 1. basic server properties - port, host, protocol, etc;
-   2. everything else that is passed through to endpoint handlers.
+   "config" stores the basic server properties - port, host, protocol, etc.
+   (It is not forwarded to endpoint handlers.)
 2. `assign_handlers(endpoints)` registers the route table (callable once or
    several times; later entries are merged over earlier ones).
 3. `run()` parses the port, builds the `HTTPServer` (or `ThreadingHTTPServer`),
@@ -150,10 +156,10 @@ Required before `run()` can start:
   built-in console logger so webserve only emits events.
 - `endpoints` — the route table, registered via `assign_handlers()`.
 
-Also passed through (not required by the server itself):
-- the whole `config` dict is forwarded to every endpoint handler as the
-  `config=` keyword, so handlers can read app-level settings. (Planned:
-  exclude this and pass only what handlers actually need.)
+Not passed through:
+- `config` is NOT forwarded to endpoint handlers. Handlers receive only the
+  request handler instance; if they need app-level settings, the caller binds
+  them with `functools.partial` before assigning the endpoints.
 
 Expected outcome
 ----------------
@@ -329,7 +335,7 @@ events are emitted on `self.events` for the caller to log (see
               `super().__init__`, the request line, headers and `rfile`/`wfile`
               are available.
             - Captured from the enclosing `_get_handler()` scope: `server` (the
-              `Webserver`, providing `config`, events and logging) and `endpoints`
+              `Webserver`, providing events and logging) and `endpoints`
               (the route table).
             - `protocol_version = "HTTP/1.1"` enables keep-alive.
 
@@ -363,8 +369,7 @@ events are emitted on `self.events` for the caller to log (see
                 1. Match the request path against `endpoints`; if nothing
                    matches, raise `HTTP404`.
                 2. Enter `with self._request:` to activate the request scope and
-                   call the matching endpoint renderer with
-                   `(self, config=server.config)`.
+                   call the matching endpoint renderer with `(self)`.
                 3. Send the returned `WebResponse` in one of three modes:
                    - `is_done`  — the renderer already wrote headers and body;
                      nothing more is sent.
@@ -391,7 +396,7 @@ events are emitted on `self.events` for the caller to log (see
                     assert callable(renderer), 'Webserve: Whoops, renderer returned from get_matching_endpoint() must be callable'
 
                     with self._request:
-                        response: WebResponse = WebResponse.from_existing(renderer(self, config=server.config))
+                        response: WebResponse = WebResponse.from_existing(renderer(self))
 
                     if response.is_done:
                         # if all necessary headers and body were already sent within the
@@ -474,7 +479,7 @@ events are emitted on `self.events` for the caller to log (see
                     renderer: Callable | None = endpoints.get(statuscode,None)
                     
                     if renderer and callable(renderer) and send_body:
-                        response: WebResponse = WebResponse.from_existing(renderer(self, config=server.config, msg = e))
+                        response: WebResponse = WebResponse.from_existing(renderer(self, msg = e))
                         body_encoding = response.body_text_encoding or default_body_encoding
                         content = response.body
                         if not response.is_binary:

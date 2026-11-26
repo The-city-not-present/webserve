@@ -19,6 +19,46 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: stop passing `config` to endpoint handlers (contract change)
+
+- **Requested:** 2026-11-26
+- **Implemented:** 2026-11-26
+- **Where:** `src/webserver.py` (`handle_request`) and its docstrings.
+
+### What & why
+
+webserve used to forward the whole `config` dict to every endpoint handler as
+the `config=` keyword, coupling webserver config (host/port) with app config.
+To get a cleaner separation, webserve no longer passes `config` at all: a
+handler is now called as `renderer(net_request_handler)`.
+
+Callers that need app-level settings in handlers bind them with
+`functools.partial` before assigning the endpoint table (keys preserved), e.g.
+`{pattern: partial(handler, config=app_config) for pattern, handler in endpoints.items()}`.
+
+### Input (before)
+
+```python
+with self._request:
+    response: WebResponse = WebResponse.from_existing(renderer(self, config=server.config))
+```
+
+### Output (after)
+
+```python
+with self._request:
+    response: WebResponse = WebResponse.from_existing(renderer(self))
+```
+
+### Repeat
+
+1. `handle_request` calls a renderer with only the request-handler instance
+   (and `msg=` for status-code renderers).
+2. Any caller that wants config in handlers binds it via `functools.partial`
+   when building the endpoint dict.
+
+---
+
 ## webserve: emit start/stop/request/error events instead of printing (configurable built-in logging)
 
 - **Requested:** 2026-11-08
