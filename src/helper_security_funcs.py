@@ -7,9 +7,7 @@ validation (configurable size limits + the always-on request-smuggling guards).
 
 from .common_defs import (
     ErrorWebserveInternalError,
-    HTTP400,
-    HTTP414,
-    HTTP431,
+    ErrorWebserveHttpDenial,
 )
 
 
@@ -47,10 +45,16 @@ def _validate_request(raw_requestline, headers, security_config):
     - None (raises on a violation).
 
     Raises:
-    - HTTP414 if the request line exceeds ``max_request_line_size``.
-    - HTTP431 if the header count / a single header / the whole header section
-      exceeds ``max_num_headers`` / ``max_header_size`` / ``max_headers_size``.
-    - HTTP400 on a Content-Length / Transfer-Encoding smuggling violation.
+    - ErrorWebserveHttpDenial (``status_code=414``) if the request line exceeds
+      ``max_request_line_size``.
+    - ErrorWebserveHttpDenial (``status_code=431``) if the header count / a
+      single header / the whole header section exceeds ``max_num_headers`` /
+      ``max_header_size`` / ``max_headers_size``.
+    - ErrorWebserveHttpDenial (``status_code=400``) on a Content-Length /
+      Transfer-Encoding smuggling violation.
+
+    These are not control-flow responses — the request was interrupted before
+    its logical end, so they are raised as errors (see `ErrorWebserveHttpDenial`).
 
     Configurable limits (default unset = unlimited):
     - ``max_request_line_size`` — raw request line bytes (incl. CRLF).
@@ -66,11 +70,11 @@ def _validate_request(raw_requestline, headers, security_config):
     """
     max_request_line_size = security_config['max_request_line_size']
     if max_request_line_size is not None and len(raw_requestline) > max_request_line_size:
-        raise HTTP414(f'Request line too long (max {max_request_line_size} bytes)')
+        raise ErrorWebserveHttpDenial(f'Request line too long (max {max_request_line_size} bytes)', status_code=414)
 
     max_num_headers = security_config['max_num_headers']
     if max_num_headers is not None and len(headers) > max_num_headers:
-        raise HTTP431(f'Too many headers (max {max_num_headers})')
+        raise ErrorWebserveHttpDenial(f'Too many headers (max {max_num_headers})', status_code=431)
 
     max_header_size = security_config['max_header_size']
     max_headers_size = security_config['max_headers_size']
@@ -79,10 +83,10 @@ def _validate_request(raw_requestline, headers, security_config):
         for name, value in headers.items():
             line_len = len(f'{name}: {value}')
             if max_header_size is not None and line_len > max_header_size:
-                raise HTTP431(f'Header too large (max {max_header_size} characters): {name}')
+                raise ErrorWebserveHttpDenial(f'Header too large (max {max_header_size} characters): {name}', status_code=431)
             total += line_len + 2  # CRLF terminator per line
         if max_headers_size is not None and total > max_headers_size:
-            raise HTTP431(f'Header section too large (max {max_headers_size} characters)')
+            raise ErrorWebserveHttpDenial(f'Header section too large (max {max_headers_size} characters)', status_code=431)
 
     content_lengths = headers.get_all('Content-Length')
     transfer_encodings = headers.get_all('Transfer-Encoding') or []
@@ -90,17 +94,17 @@ def _validate_request(raw_requestline, headers, security_config):
     if transfer_encodings:
         unsupported = [t for t in transfer_encodings if (t or '').strip().lower() != 'chunked']
         if unsupported:
-            raise HTTP400('Unsupported Transfer-Encoding (only "chunked" is supported)')
+            raise ErrorWebserveHttpDenial('Unsupported Transfer-Encoding (only "chunked" is supported)', status_code=400)
         if content_lengths:
-            raise HTTP400('Transfer-Encoding and Content-Length are mutually exclusive')
+            raise ErrorWebserveHttpDenial('Transfer-Encoding and Content-Length are mutually exclusive', status_code=400)
 
     if content_lengths:
         values = [v.strip() for v in content_lengths]
         if len(set(values)) > 1:
-            raise HTTP400('Conflicting Content-Length headers')
+            raise ErrorWebserveHttpDenial('Conflicting Content-Length headers', status_code=400)
         try:
             length = int(values[0])
         except ValueError:
-            raise HTTP400(f'Invalid Content-Length: {values[0]!r}') from None
+            raise ErrorWebserveHttpDenial(f'Invalid Content-Length: {values[0]!r}', status_code=400) from None
         if length < 0:
-            raise HTTP400(f'Invalid Content-Length (negative): {values[0]!r}')
+            raise ErrorWebserveHttpDenial(f'Invalid Content-Length (negative): {values[0]!r}', status_code=400)

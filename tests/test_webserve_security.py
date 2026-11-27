@@ -6,6 +6,7 @@ they need no live server.
 """
 
 import io
+from email.message import Message
 
 import pytest
 
@@ -17,13 +18,16 @@ from ..src.common_defs import (
     HTTP414,
     HTTP431,
     ErrorWebserveInternalError,
+    ErrorWebserveHttpDenial,
 )
 from ..src.helper_body_reader_proxy import (
     HTTPBodyChunkedReader,
 )
+from ..src.helper_security_funcs import _validate_request
 from ..src.webserver import (
     _assert_no_header_injection,
     _http_status_for_exception,
+    _http_status_for_error,
     _resolve_security_config,
 )
 
@@ -113,6 +117,57 @@ def test_http_status_for_exception_maps_known_and_unknown():
     assert _http_status_for_exception(RuntimeError("x")) == 503
 
 
+def test_http_status_for_error_uses_carried_status_code():
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=400)) == 400
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=413)) == 413
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=431)) == 431
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=503)) == 503
+
+
+def test_http_status_for_error_falls_back_to_503():
+    assert _http_status_for_error(RuntimeError("x")) == 503
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=200)) == 503
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=399)) == 503
+    assert _http_status_for_error(ErrorWebserveHttpDenial("x", status_code=600)) == 503
+
+
+# --- request-envelope validation (security denials) -------------------------
+
+def test_validate_request_rejects_oversized_request_line():
+    config = _resolve_security_config({"max_request_line_size": 10})
+    with pytest.raises(ErrorWebserveHttpDenial) as excinfo:
+        _validate_request(b"GET /very/long/path HTTP/1.1\r\n", Message(), config)
+    assert excinfo.value.status_code == 414
+
+
+def test_validate_request_rejects_too_many_headers():
+    config = _resolve_security_config({"max_num_headers": 1})
+    headers = Message()
+    headers["A"] = "1"
+    headers["B"] = "2"
+    with pytest.raises(ErrorWebserveHttpDenial) as excinfo:
+        _validate_request(b"GET / HTTP/1.1\r\n", headers, config)
+    assert excinfo.value.status_code == 431
+
+
+def test_validate_request_rejects_conflicting_content_length():
+    headers = Message()
+    headers.add_header("Content-Length", "10")
+    headers.add_header("Content-Length", "11")
+    with pytest.raises(ErrorWebserveHttpDenial) as excinfo:
+        _validate_request(b"GET / HTTP/1.1\r\n", headers, _resolve_security_config(None))
+    assert excinfo.value.status_code == 400
+
+
+def test_validate_request_rejects_transfer_encoding_with_content_length():
+    headers = Message()
+    headers["Content-Length"] = "10"
+    headers["Transfer-Encoding"] = "chunked"
+    with pytest.raises(ErrorWebserveHttpDenial) as excinfo:
+        _validate_request(b"POST / HTTP/1.1\r\n", headers, _resolve_security_config(None))
+    assert excinfo.value.status_code == 400
+
+
 # --- chunked body reader limits -------------------------------------------
 
 def _chunked(*chunks):
@@ -121,8 +176,9 @@ def _chunked(*chunks):
 
 def test_chunked_reader_enforces_max_chunk_size():
     reader = HTTPBodyChunkedReader(io.BytesIO(_chunked(b"AAAAA")), max_chunk_size=4)
-    with pytest.raises(HTTP413):
+    with pytest.raises(ErrorWebserveHttpDenial) as excinfo:
         reader.read()
+    assert excinfo.value.status_code == 413
 
 
 def test_chunked_reader_reads_within_limits():

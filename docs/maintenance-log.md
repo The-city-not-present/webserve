@@ -19,6 +19,55 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: security denials raise `ErrorWebserveHttpDenial` (errors, not control flow)
+
+- **Requested:** 2026-11-27
+- **Implemented:** 2026-11-27
+- **Where:** `src/common_defs.py`, `src/helper_security_funcs.py`,
+  `src/helper_body_reader_proxy.py`, `src/helper_utility_funcs.py`,
+  `src/webserver.py`; `tests/test_webserve_security.py`.
+
+### What & why
+
+Two kinds of 4xx were previously mixed in one control-flow branch:
+
+- **Responses** — the request reached its logical end and the handler answered
+  with a negative result (404 not found, 403 forbidden, 405 method, ...).
+- **Errors** — the request was *interrupted* before its logical end by a
+  security constraint (oversized request line/header/body, a request-smuggling
+  violation, ...).
+
+The former are normal control flow; the latter are errors and should be
+reported as such (server-side `error` event, `config['error']` delivery
+switches, `show_errors_full_stacktrace`). So webserve's own interruptions now
+raise `ErrorWebserveHttpDenial` — a real exception carrying `status_code` —
+instead of the `HTTP414`/`HTTP431`/`HTTP400`/`HTTP413` control-flow classes:
+
+- `_validate_request` — `414` (request line), `431` (header count/size),
+  `400` (request-smuggling guards).
+- `_create_request_body` — `413` (`max_request_body_length`).
+- `HTTPBodyChunkedReader` — `413` (`max_chunk_size`).
+
+`ErrorWebserveHttpDenial` is NOT added to the control-flow
+`except (HTTP404, ...)` tuple; it flows to the generic `except Exception`
+branch, which now derives the status via `_http_status_for_error(e)`:
+`e.status_code` when it is an int in the 4xx/5xx range, otherwise 503. The
+`400`/`413`/`414`/`431` denials still close the connection (unread body bytes
+cannot be skipped safely). The `HTTP*` classes remain available as a
+handler-side control-flow shorthand, unchanged.
+
+### Repeat
+
+1. Webserve's own rejected requests raise `ErrorWebserveHttpDenial(message,
+   status_code=...)`; they are errors, never control flow.
+2. Add a passthrough `except ErrorWebserveHttpDenial: raise` before the generic
+   handler-error wrapper, so a body-read denial is not wrapped in
+   `ErrorWebserveHandlerCarriedError` (which would drop its `status_code`).
+3. The error branch picks the status with `_http_status_for_error`, not a
+   hardcoded 503.
+
+---
+
 ## webserve: `config['error']` bucket replaces `security['deliver_exception']`
 
 - **Requested:** 2026-11-27

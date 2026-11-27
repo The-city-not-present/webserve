@@ -3,31 +3,45 @@ from collections.abc import Iterable, Callable # for type annotations
 from dataclasses import dataclass, field # for type annotations
 
 
+class ErrorWebserveBaseExceptionClass(Exception):
+    """Common predecessor for exception classes here"""
 
-class ErrorWebserveInternalError(Exception):
+class ErrorWebserveInternalError(ErrorWebserveBaseExceptionClass):
     """For webserve-internal errors (bad config, header injection, ...)."""
 
-class ErrorWebserveHandlerCarriedError(Exception):
+class ErrorWebserveHandlerCarriedError(ErrorWebserveBaseExceptionClass):
     """For errors — carries an exception thrown within an endpoint handler."""
 
+class ErrorWebserveHttpDenial(ErrorWebserveBaseExceptionClass):
+    """For errors raised from http constraints/security - too long headers, and similar.
 
-class HTTP404(Exception):
+    These are not control-flow responses: the request was interrupted before it
+    reached its logical end, so they are treated as errors (subject to the
+    `config['error']` delivery switches). They carry a ``status_code`` so the
+    error path can answer with the right HTTP code instead of the generic 503.
+    """
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+class HTTP404(ErrorWebserveBaseExceptionClass):
     """For HTTP 404"""
 
-class HTTP403(Exception):
+class HTTP403(ErrorWebserveBaseExceptionClass):
     """For HTTP 403"""
 
-class HTTP400(Exception):
+class HTTP400(ErrorWebserveBaseExceptionClass):
     """For HTTP 400 Bad Request (a malformed/ambiguous request, e.g. conflicting
     Content-Length or an unsupported Transfer-Encoding)."""
 
-class HTTP413(Exception):
+class HTTP413(ErrorWebserveBaseExceptionClass):
     """For HTTP 413 Payload Too Large (request exceeded a configured size limit)."""
 
-class HTTP414(Exception):
+class HTTP414(ErrorWebserveBaseExceptionClass):
     """For HTTP 414 URI Too Long (request line exceeded a configured size limit)."""
 
-class HTTP431(Exception):
+class HTTP431(ErrorWebserveBaseExceptionClass):
     """For HTTP 431 Request Header Fields Too Large (header count/size limit exceeded)."""
 
 

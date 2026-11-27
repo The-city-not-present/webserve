@@ -17,6 +17,14 @@ Or, just return WebResponse with http status 4xx. If raised, they are not treate
 and not subject to error reporting config - they are a shorthand way to return http 4xx, and
 error text becomes returned text directly.
 
+Webserve's own interruptions (a security constraint rejected the request — an
+oversized request line/header/body, a request-smuggling violation, ...) raise
+`ErrorWebserveHttpDenial` carrying a `status_code`. Unlike the `HTTP*` classes
+these ARE errors: the request was interrupted before its logical end, so they
+flow through the generic error path (subject to the `config['error']` switches
+and `show_errors_full_stacktrace`), with the carried `status_code` used as the
+HTTP status instead of 503.
+
 The "connection" is an abstraction to retain some objects between requests within the same TCP connection.
 """
 
@@ -34,6 +42,7 @@ import traceback # for server-side error event logging (not used to deliver over
 from .common_defs import (
     ErrorWebserveInternalError,
     ErrorWebserveHandlerCarriedError,
+    ErrorWebserveHttpDenial,
     WebResponse,
     HTTP403,
     HTTP404,
@@ -46,6 +55,7 @@ from .common_defs import (
 from .helper_utility_funcs import (
     as_chunks,
     _http_status_for_exception,
+    _http_status_for_error,
     _resolve_logging_config,
     _resolve_security_config,
     _resolve_error_config,
@@ -162,6 +172,9 @@ endpoints should be a dict:
     (default `False`, deliver the full traceback instead of `str(exception)`).
     The 404/403/400/413/414/431 status-code exceptions are control flow, not
     errors: their harmless message is always delivered, without a stack trace.
+    Webserve's own interruptions raise `ErrorWebserveHttpDenial` (carrying a
+    `status_code`); those ARE errors and use this same 503 delivery path, but the
+    carried `status_code` becomes the HTTP status instead of 503.
     See `_resolve_error_config`.
   - `config['logging']` (optional dict): two switches — `to_stdout` (default
     `True`) for the built-in console logger, and `to_event_queue` (default
@@ -359,7 +372,7 @@ enabled) for the caller to log.
                     content_length = int(content_length)
                     max_body_length = server.security_config['max_request_body_length']
                     if max_body_length is not None and content_length > max_body_length:
-                        raise HTTP413(f'Request body too large (limit {max_body_length} bytes)')
+                        raise ErrorWebserveHttpDenial(f'Request body too large (limit {max_body_length} bytes)', status_code=413)
                     return HTTPBodyFixedLengthReader(self._net_request_handler.rfile, content_length)
                 return HTTPBodyEmptyReader()
             
@@ -468,9 +481,11 @@ enabled) for the caller to log.
                      up front, body iterated via `as_chunks()`.
                    - default    — `Content-Length` set from the (encoded) body;
                      text or binary via `is_binary` / `body_text_encoding`.
-                4. On `HTTP404`/`HTTP403`, send the corresponding status (using
-                   a registered status-code renderer if one exists); on any
-                   other exception, send 503 and report the error.
+                4. On `HTTP404`/`HTTP403` (and the other `HTTP*` control-flow
+                   classes), send the corresponding status (using a registered
+                   status-code renderer if one exists); on any other exception,
+                   send 503 (or the exception's carried `status_code`, for an
+                   `ErrorWebserveHttpDenial`) and report the error.
                 """
 
                 def make_raise_err_404_not_found(path):
@@ -494,6 +509,8 @@ enabled) for the caller to log.
                             try:
                                 response: WebResponse = WebResponse.coerce(renderer(self, event_data))
                             except (HTTP404, HTTP403, HTTP400, HTTP413, HTTP414, HTTP431):
+                                raise
+                            except ErrorWebserveHttpDenial:
                                 raise
                             except Exception as e:
                                 raise ErrorWebserveHandlerCarriedError(f'{e}') from e
@@ -617,7 +634,14 @@ enabled) for the caller to log.
                             self.wfile.write(content)
                         
                 except Exception as e:
-                    self.send_response(503)
+                    status_code = _http_status_for_error(e)
+                    self.send_response(status_code)
+                    # A 400/413/414/431 denial means the request envelope/body was
+                    # rejected before being fully read, so there may be unread bytes
+                    # we cannot reliably skip; close the connection instead of
+                    # trying to keep-alive.
+                    if status_code in (400, 413, 414, 431):
+                        self.close_connection = True
                     body_encoding = default_body_encoding
                     self.send_header('Content-type', f'text/plain; charset={body_encoding}')
                     body = b''

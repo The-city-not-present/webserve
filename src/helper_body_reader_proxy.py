@@ -3,7 +3,7 @@
 from typing import Protocol
 import sys # for error reporting
 
-from .common_defs import HTTP413
+from .common_defs import ErrorWebserveHttpDenial
 
 
 class ErrorReadInterrupt(Exception):
@@ -124,7 +124,10 @@ class HTTPBodyChunkedReader:
         # parsing the rejected (now desynchronised) body.
         if self.max_chunk_size is not None and size > self.max_chunk_size:
             self.finished = True
-            raise HTTP413(f'Chunk size {size} exceeds configured maximum {self.max_chunk_size}')
+            raise ErrorWebserveHttpDenial(
+                f'Chunk size {size} exceeds configured maximum {self.max_chunk_size}',
+                status_code=413,
+            )
 
         self.remaining = size
 

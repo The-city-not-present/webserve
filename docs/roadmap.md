@@ -22,6 +22,9 @@ by the optional `config['error']` bucket — `show_handler_errors` (default
 and `show_errors_full_stacktrace` (default `False`, deliver the full traceback
 instead of `str(exception)`). The 404/403/400/413/414/431 status-code exceptions
 are control flow, not errors — their harmless message is always delivered.
+Webserve's own interruptions (security denials) raise `ErrorWebserveHttpDenial`
+carrying a `status_code`; those go through the error path and the carried
+`status_code` is used as the HTTP status instead of 503.
 See `maintenance-log.md` for the full entry.
 
 ## Logging (config)

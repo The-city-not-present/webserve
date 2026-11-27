@@ -104,8 +104,11 @@ The following concerns are now addressed in code via the optional
   `show_errors_full_stacktrace` (default `False`, send the full traceback
   instead of `str(exception)`). The 404/403/400/413/414/431 status-code
   exceptions are control flow, not errors: their harmless message is always
-  delivered (never a stack trace). The full traceback is always logged
-  server-side via the `error` event.
+  delivered (never a stack trace). Webserve's own interruptions (security
+  denials) raise `ErrorWebserveHttpDenial` with a `status_code` and go through
+  the error path (delivery switches + full-traceback switch apply), with the
+  carried `status_code` used as the HTTP status instead of 503. The full
+  traceback is always logged server-side via the `error` event.
 - **#5 404/403 omit Content-Type** — the 404/403 (and new 400/413/414/431) branch
   always sends `Content-Type`.
 - **#6 request-smuggling guards** — unconditional: conflicting/duplicate

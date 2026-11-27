@@ -1,6 +1,5 @@
+"""This module is a grab-bag for helper functions"""
 
-# from bs4 import BeautifulSoup
-# import re
 from collections.abc import Iterator, Iterable # for type annotations
 from typing import BinaryIO
 import sys # for error reporting
@@ -21,27 +20,6 @@ from .common_defs import (
 
 from .config import CONFIG_DEFAULT_STDOUT_CHUNK_SIZE
 
-
-# def sanitize_dom(classname, txt) -> str:
-#     def sanitize_classname(s):
-#         def err(i):
-#             raise Exception(f'Not valid class name: {i}')
-#         s = f'{s}'.split()
-#         return ' '.join([part if re.match(r'^\s*\w[\w\-]*\w\s*$',part) else err(part) for part in s])
-#
-#
-#     soup = BeautifulSoup("<div></div>", "html.parser")
-#     div = soup.div
-#
-#     fragment = BeautifulSoup(txt, "html.parser")
-#
-#     # IMPORTANT: iterate over a copy
-#     for child in list(fragment.contents):
-#         div.append(child)
-#
-#     div["class"] = sanitize_classname(classname).split()
-#
-#     return str(div)
 
 
 def as_chunks(
@@ -93,6 +71,26 @@ def _http_status_for_exception(e):
         return 414
     if isinstance(e, HTTP431):
         return 431
+    return 503
+
+
+def _http_status_for_error(e):
+    """Return the HTTP status code to send for a non-control-flow error.
+
+    Webserve's own interruptions (security-constraint denials) carry a
+    ``status_code``; any other exception falls back to 503.
+
+    Input:
+    - e: the exception to map.
+
+    Output:
+    - an int HTTP status code: ``e.status_code`` when the exception carries a
+      ``status_code`` attribute whose value is an int in the 4xx/5xx range,
+      otherwise 503.
+    """
+    status_code = getattr(e, 'status_code', None)
+    if isinstance(status_code, int) and 400 <= status_code <= 599:
+        return status_code
     return 503
 
 
@@ -226,7 +224,10 @@ def _resolve_error_config(config_error):
 
         The 404/403/400/413/414/431 status-code exceptions are control flow, not
         errors: their (harmless) message is always delivered, without a stack
-        trace and without being gated by these switches.
+        trace and without being gated by these switches. Webserve's own
+        interruptions raise ``ErrorWebserveHttpDenial`` (carrying a
+        ``status_code``): those ARE errors and are gated by these switches, but
+        the carried ``status_code`` is used as the HTTP status instead of 503.
 
     Output:
     - a dict with keys ``show_handler_errors`` (default ``True``),
