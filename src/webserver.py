@@ -7,13 +7,13 @@ The engine is organized into three nested layers 1. **Server**, 2. **Connection*
 What you need: 1. pass config, assign endpoints and call .run() on server object, 2. wait when handlers
 are called, for every received request matching some of the endpoints.
 
-Handlers (that's what you have passed as a dict with endpoints) are callables that take a single
-argument - an instance of BaseHTTPRequestHandler -
+Handlers (that's what you have passed as a dict with endpoints) are callables that take two
+arguments - an instance of BaseHTTPRequestHandler and a per-request `event_data` dict -
 and should return an object of pre-defined "WebResponse" format, or following a similar contract
 (not necessarily an exact descendant of the "WebResponse" class defined in `common_defs`).
 
 webserve does NOT pass the app config to handlers. If a handler needs app-level settings, bind
-them with functools.partial before assigning (e.g. partial(handler, config=app_config)).
+them with functools.partial before assigning (e.g. partial(handler, app_data=app_config)).
 
 A handler can also raise the `HTTP404` or `HTTP403` exceptions (defined in `common_defs`, imported here)
 as an alternative way to return an HTTP 404 or 403 response.
@@ -98,13 +98,14 @@ server.run()
 endpoints should be a dict:
 - as key, use exact patterns (str), or re.compile regexes
 - as values, use handler functions:
-    that accept a single argument:
+    that accept two arguments:
       1. an instance of BaseHTTPRequestHandler enriched with a request_body property (that supports .read() - can be used as file-like object)
+      2. an `event_data` dict with per-request data (empty for a plain request; a 404/403 status-code renderer receives `{'msg': <exception>}`)
     and should return
       an instance of WebResponse (or compatible, per protocol) - with headers, status_code, body, and some flags
 
   To give handlers app-level settings, bind them with functools.partial before
-  assigning (e.g. `partial(handler, config=app_config)`), so each handler keeps
+  assigning (e.g. `partial(handler, app_data=app_config)`), so each handler keeps
   its own signature and webserve stays unaware of the app config.
   
   Handler will get called on any http method - GET, POST, HEAD, PATCH, DELETE, PUT, FOO, BAR... Check .method attribute and return http 405 if it's not GET, or not what you support
@@ -158,8 +159,9 @@ Required before `run()` can start:
 
 Not passed through:
 - `config` is NOT forwarded to endpoint handlers. Handlers receive only the
-  request handler instance; if they need app-level settings, the caller binds
-  them with `functools.partial` before assigning the endpoints.
+  request handler instance plus an `event_data` dict; if they need app-level
+  settings, the caller binds them with `functools.partial` before assigning the
+  endpoints.
 
 Expected outcome
 ----------------
@@ -369,7 +371,8 @@ events are emitted on `self.events` for the caller to log (see
                 1. Match the request path against `endpoints`; if nothing
                    matches, raise `HTTP404`.
                 2. Enter `with self._request:` to activate the request scope and
-                   call the matching endpoint renderer with `(self)`.
+                   call the matching endpoint renderer with `(self, event_data)`
+                   (an empty dict for a plain request).
                 3. Send the returned `WebResponse` in one of three modes:
                    - `is_done`  — the renderer already wrote headers and body;
                      nothing more is sent.
@@ -395,8 +398,9 @@ events are emitted on `self.events` for the caller to log (see
                     renderer = get_matching_endpoint(path,endpoints) or make_raise_err_404_not_found(path)
                     assert callable(renderer), 'Webserve: Whoops, renderer returned from get_matching_endpoint() must be callable'
 
+                    event_data = {}
                     with self._request:
-                        response: WebResponse = WebResponse.from_existing(renderer(self))
+                        response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
 
                     if response.is_done:
                         # if all necessary headers and body were already sent within the
@@ -479,7 +483,8 @@ events are emitted on `self.events` for the caller to log (see
                     renderer: Callable | None = endpoints.get(statuscode,None)
                     
                     if renderer and callable(renderer) and send_body:
-                        response: WebResponse = WebResponse.from_existing(renderer(self, msg = e))
+                        event_data = {'msg': e}
+                        response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
                         body_encoding = response.body_text_encoding or default_body_encoding
                         content = response.body
                         if not response.is_binary:

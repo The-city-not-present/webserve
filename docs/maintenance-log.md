@@ -19,6 +19,53 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: handlers receive `event_data`; app config bound as `app_data` by the caller
+
+- **Requested:** 2026-11-26
+- **Implemented:** 2026-11-26
+- **Where:** `src/webserver.py` (`handle_request`) and its docstrings.
+
+### What & why
+
+The handler contract is now `renderer(net_request_handler, event_data, app_data)`.
+webserve calls `renderer(self, event_data)` where `event_data` is a per-request
+dict (empty for a plain request). The 404/403 status-code renderer receives the
+caught exception as `event_data['msg']` (replacing the old `msg=` kwarg).
+webserve never passes `app_data`; the caller binds its config with
+`functools.partial(handler, app_data=config)` when building the endpoint dict.
+
+### Input (before)
+
+```python
+with self._request:
+    response: WebResponse = WebResponse.from_existing(renderer(self))
+# ...
+renderer = endpoints.get(statuscode, None)
+if renderer and callable(renderer) and send_body:
+    response: WebResponse = WebResponse.from_existing(renderer(self, msg=e))
+```
+
+### Output (after)
+
+```python
+event_data = {}
+with self._request:
+    response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+# ...
+renderer = endpoints.get(statuscode, None)
+if renderer and callable(renderer) and send_body:
+    event_data = {'msg': e}
+    response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+```
+
+### Repeat
+
+1. webserve's renderer contract is `renderer(net_request_handler, event_data)`;
+   `event_data` is always a dict.
+2. Callers bind app config via `functools.partial(handler, app_data=...)`.
+
+---
+
 ## webserve: stop passing `config` to endpoint handlers (contract change)
 
 - **Requested:** 2026-11-26
