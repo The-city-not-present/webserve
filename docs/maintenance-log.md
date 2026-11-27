@@ -19,6 +19,40 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: own test suite moved into the submodule
+
+- **Requested:** 2026-11-27
+- **Implemented:** 2026-11-27
+- **Where:** new `tests/` package + `tests/__init__.py`; new `requirements-dev.txt`.
+
+### What & why
+
+webserve had no tests of its own — its behavior was exercised only by tests in
+the parent projects that embed it (`gitgui/tests/test_webserve_*.py`). Those are
+now moved here so the library is tested when cloned standalone too:
+
+- `tests/test_webserve_logging.py` — event-emitter listener isolation + built-in
+  logger gating (`Logger(enabled=False)`).
+- `tests/test_webserve_logging_config.py` — `config['logging']` resolution and
+  `emit_event` gating.
+- `tests/test_webserve_security.py` — `config['security']` resolution and the
+  unconditional guards (header injection, status-code mapping, chunked body
+  limits).
+
+`tests/` is a package and the tests use relative imports
+(`from ..src.<module> import ...`), so they reach webserve's own `src` both when
+the repo is checked out on its own (`webserve.tests.*`) and when embedded as a
+submodule (`<parent>.webserver_engine.webserve.tests.*`). `requirements-dev.txt`
+declares the test-only deps (`pytest`, `pytest-html`).
+
+### Repeat
+
+1. New webserve tests go in `tests/` and import via `from ..src.<module>`, never
+   via an absolute `src.*` path.
+2. Keep `requirements-dev.txt` in sync with test-only dependencies.
+
+---
+
 ## webserve: split helper functions out of webserver.py
 
 - **Requested:** 2026-11-27
