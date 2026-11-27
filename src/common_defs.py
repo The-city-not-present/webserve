@@ -13,7 +13,20 @@ class HTTP404(Exception):
     """For HTTP 404"""
 
 class HTTP403(Exception):
-    """For HTTP 404"""
+    """For HTTP 403"""
+
+class HTTP400(Exception):
+    """For HTTP 400 Bad Request (a malformed/ambiguous request, e.g. conflicting
+    Content-Length or an unsupported Transfer-Encoding)."""
+
+class HTTP413(Exception):
+    """For HTTP 413 Payload Too Large (request exceeded a configured size limit)."""
+
+class HTTP414(Exception):
+    """For HTTP 414 URI Too Long (request line exceeded a configured size limit)."""
+
+class HTTP431(Exception):
+    """For HTTP 431 Request Header Fields Too Large (header count/size limit exceeded)."""
 
 
 

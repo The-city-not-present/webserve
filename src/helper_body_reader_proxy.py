@@ -3,6 +3,8 @@
 from typing import Protocol
 import sys # for error reporting
 
+from .common_defs import HTTP413
+
 
 class ErrorReadInterrupt(Exception):
     """When not read full message"""
@@ -21,7 +23,7 @@ class FileLikeObject(Protocol):
 
 
 
-class HTTPBodyLimitedReader:
+class HTTPBodyFixedLengthReader:
     def __init__(self, rfile: FileLikeObject, content_length: int):
         self.rfile: FileLikeObject = rfile
         self.remaining = content_length
@@ -78,10 +80,13 @@ class HTTPBodyMissingReader:
 
 
 class HTTPBodyChunkedReader:
-    def __init__(self, rfile: FileLikeObject):
+    def __init__(self, rfile: FileLikeObject, max_chunk_size: int | None = None):
         self.rfile: FileLikeObject = rfile
         self.remaining = 0
         self.finished = False
+        # Optional per-chunk security limit (None => unlimited, the pre-existing
+        # behavior). The total length of a chunked body is deliberately unbounded.
+        self.max_chunk_size = max_chunk_size
 
     def _readline(self):
         line = self.rfile.readline()
@@ -111,6 +116,15 @@ class HTTPBodyChunkedReader:
                     break
 
             return
+
+        # Reject an oversized chunk *before* allocating/reading its bytes; this is
+        # the memory-exhaustion guard (a huge declared chunk must not be read in
+        # one gulp). The limit is optional and defaults to unlimited. Mark the
+        # reader finished first so a later __del__ drain doesn't try to resume
+        # parsing the rejected (now desynchronised) body.
+        if self.max_chunk_size is not None and size > self.max_chunk_size:
+            self.finished = True
+            raise HTTP413(f'Chunk size {size} exceeds configured maximum {self.max_chunk_size}')
 
         self.remaining = size
 

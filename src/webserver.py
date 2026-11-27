@@ -4,7 +4,7 @@
 
 The engine is organized into three nested layers 1. **Server**, 2. **Connection**, 3. **Request**.
 
-What you need: 1. pass config, assign endpoints and call .run() on server object, 2. wait when handlers
+What you need: 1. pass config, with security constraints, assign endpoints and call .run() on server object, 2. wait when handlers
 are called, for every received request matching some of the endpoints.
 
 Handlers (that's what you have passed as a dict with endpoints) are callables that take two
@@ -12,11 +12,8 @@ arguments - an instance of BaseHTTPRequestHandler and a per-request `event_data`
 and should return an object of pre-defined "WebResponse" format, or following a similar contract
 (not necessarily an exact descendant of the "WebResponse" class defined in `common_defs`).
 
-webserve does NOT pass the app config to handlers. If a handler needs app-level settings, bind
-them with functools.partial before assigning (e.g. partial(handler, app_data=app_config)).
-
-A handler can also raise the `HTTP404` or `HTTP403` exceptions (defined in `common_defs`, imported here)
-as an alternative way to return an HTTP 404 or 403 response.
+An alternative way to return http 404/403/400/413 - raise the `HTTP404`/403/400/413 exceptions (defined in `common_defs`, imported here).
+Or, just return WebResponse with http status 4xx.
 
 The "connection" is an abstraction to retain some objects between requests within the same TCP connection.
 """
@@ -37,10 +34,22 @@ from .common_defs import (
     WebResponse,
     HTTP403,
     HTTP404,
+    HTTP400,
+    HTTP413,
+    HTTP414,
+    HTTP431,
 )
 
 from .helper_utility_funcs import (
     as_chunks,
+    _http_status_for_exception,
+    _resolve_logging_config,
+    _resolve_security_config,
+)
+
+from .helper_security_funcs import (
+    _assert_no_header_injection,
+    _validate_request,
 )
 
 
@@ -51,7 +60,7 @@ from .events import WebserveEvents
 
 
 from .helper_body_reader_proxy import (
-    HTTPBodyLimitedReader,
+    HTTPBodyFixedLengthReader,
     HTTPBodyChunkedReader,
     HTTPBodyEmptyReader,
     HTTPBodyMissingReader,
@@ -74,27 +83,41 @@ ServerClass = Callable[
 default_body_encoding = 'utf-8'
 
 
+# Message sent to the client for a 503 when `security['deliver_exception']` is off.
+INTERNAL_ERROR_MESSAGE = 'Internal server error'
+
+
 class Webserver:
     """Usage:
-1. set base properties in the config object - http port, host, protocol, plus the ``is_threading`` and ``logging_enabled`` flags (all config keys)
+1. set base properties in the config object - http port, host, protocol, plus the ``is_threading`` flag and the ``security`` / ``logging`` buckets (all config keys)
 2. assign handlers per endpoint, as a dict (keys are either strings or regexs)
 3. call run()
 
 Example:
-if not config.get('http_host'):
-    config['http_host'] = 'localhost'
-if not config.get('http_port'):
-    config['http_port'] = find_free_port(config['http_host'], start=PORT_START_WITH)
-if not config.get('http_protocol'):
-    config['http_protocol'] = 'http'
-if not config.get('http_address'):
-    config['http_address'] = (
-        f'{config["http_protocol"]}://'
-        f'{config["http_host"]}:{config["http_port"]}'
-    )
+# prepare an instance of Webserver class
+# a wrapper around python http.server - no flask or django
+config['http_host'] = 'localhost'
+config['http_port'] = find_free_port(config['http_host'], start=PORT_START_WITH)
+config['http_protocol'] = 'http'
+config['http_address'] = (
+    f'{config["http_protocol"]}://'
+    f'{config["http_host"]}:{config["http_port"]}'
+)
+config['security'] = {}
+config['security']['max_timeout'] = 30
+config['security']['max_chunk_size'] = 10_000_000
+config['security']['max_request_body_length'] = 100_000_000
+config['security']['max_num_headers'] = 100
+config['security']['max_request_line_size'] = 8192 # request line size
+config['security']['max_header_size'] = 16384 # constraint for each header
+config['security']['max_headers_size'] = 65536 # overall size of header section
+config['security']['deliver_exception'] = False
 config['is_threading'] = True
-config['logging_enabled'] = True
-server = Webserver(config) # a wrapper around python http.server - no flask or django
+config['logging'] = {
+    'to_stdout': True,
+    'to_event_queue': False, # warning: if setting to true, ensure queue is consumed, to not hit memory issues
+}
+server = Webserver(config)
 server.assign_handlers(endpoints)
 server.run()
 
@@ -118,8 +141,16 @@ endpoints should be a dict:
   Or, you can do all outputs to the instance of BaseHTTPRequestHandler you received directly, and return WebResponse with is_done=True flag.
 
   Webserver exposes:
-  - `config['logging_enabled']` (default True): when False, the built-in
-    console logging is disabled and webserve only emits events.
+  - `config['security']` (optional dict): a bucket of security restrictions
+    (max timeout, max chunk size, max Content-Length request-body length, max
+    header count / single-header size / header-section size, max request-line
+    size, and whether the 503 body echoes an exception message). All numeric
+    limits default to unset (unlimited); see `_resolve_security_config`.
+  - `config['logging']` (optional dict): two switches — `to_stdout` (default
+    `True`) for the built-in console logger, and `to_event_queue` (default
+    `False`) for emitting structured events to subscribers. ⚠ Warning: when
+    `to_event_queue` is enabled, the event queue must be consumed by the
+    subscribers, otherwise memory grows without bound.
   - `events` (a WebserveEvents): subscribe `listener(event_name, payload)` to
     receive `webserver_start`, `webserver_stop`, `request`, and `error` events,
     and implement the logging on the caller side.
@@ -132,8 +163,9 @@ Layer 1: Server — life cycle, inputs, outcome
 Life cycle
 ----------
 1. Constructed once by the caller with a single `config` dict. "config" stores
-   the basic server properties - port, host, protocol, and the `is_threading` /
-   `logging_enabled` flags. (It is not forwarded to endpoint handlers.)
+   the basic server properties - port, host, protocol, the `is_threading` flag,
+   and the `security` / `logging` buckets. (It is not forwarded to endpoint
+   handlers.)
 2. `assign_handlers(endpoints)` registers the route table (callable once or
    several times; later entries are merged over earlier ones).
 3. `run()` parses the port, builds the `HTTPServer` (or `ThreadingHTTPServer`),
@@ -155,8 +187,17 @@ Required before `run()` can start:
   `ThreadingHTTPServer` (one thread per connection, `daemon_threads=True`);
   `False` selects the single-threaded `HTTPServer`. This is a boolean switch
   only — there is no thread-count knob.
-- `config['logging_enabled']` (default `True`) — `False` disables the
-  built-in console logger so webserve only emits events.
+- `config['logging']` (optional) — a dict of logging switches (see
+  `_resolve_logging_config`): `to_stdout` (default `True`, the built-in console
+  logger) and `to_event_queue` (default `False`, emit structured events). ⚠ When
+  `to_event_queue` is enabled, the event queue must be consumed by the
+  subscribers, otherwise memory grows without bound.
+- `config['security']` (optional) — a dict of security restrictions (see
+  `_resolve_security_config`): `max_timeout`, `max_chunk_size`,
+  `max_request_body_length` (Content-Length bodies only), `max_num_headers`,
+  `max_request_line_size`, `max_header_size`, `max_headers_size`,
+  `deliver_exception`. Numeric limits default to unset (unlimited);
+  `deliver_exception` defaults to `True`.
 - `endpoints` — the route table, registered via `assign_handlers()`.
 
 Not passed through:
@@ -169,8 +210,8 @@ Expected outcome
 ----------------
 A bound, running server that serves requests until stopped. Lifecycle
 (`webserver_start` / `webserver_stop`), per-request (`request`) and `error`
-events are emitted on `self.events` for the caller to log (see
-`logging_enabled`).
+events are emitted on `self.events` (when `config['logging']['to_event_queue']` is
+enabled) for the caller to log.
 """
 
     def __init__(self, config):
@@ -179,16 +220,18 @@ events are emitted on `self.events` for the caller to log (see
         self.bind_host = config.get("http_host")
         self.port = config.get("http_port")
         self._is_threading_server = config.get("is_threading", True)
-        self.logging_enabled = config.get("logging_enabled", True)
+        self.security_config = _resolve_security_config(config.get("security"))
+        self.logging_config = _resolve_logging_config(config.get("logging"))
         self.events = WebserveEvents()
-        self.logger = Logger(self.config, enabled=self.logging_enabled)
+        self.logger = Logger(self.config, enabled=self.logging_config['to_stdout'])
         self._server = None
 
     def assign_handlers(self, endpoints: dict):
         self.endpoints = {**self.endpoints,**endpoints}
 
     def emit_event(self, event_name: str, payload: dict):
-        self.events.emit(event_name, payload)
+        if self.logging_config['to_event_queue']:
+            self.events.emit(event_name, payload)
 
     def _report_error(self, e: Exception):
         traceback_str = ''.join(traceback.format_exception(e, limit=20))
@@ -217,7 +260,7 @@ events are emitted on `self.events` for the caller to log (see
             server.serve_forever()
         except KeyboardInterrupt:
             self.emit_event('webserver_stop', {'reason': 'keyboard interrupt'})
-            if self.logging_enabled:
+            if self.logging_config['to_stdout']:
                 print("\n\033[31mStopped (keyboard interrupt)\033[0m")
             # print("\033[0m", end="", flush=True)
         finally:
@@ -259,7 +302,7 @@ events are emitted on `self.events` for the caller to log (see
               `Content-Length`.
             - The request body transfer mode selects the reader:
                 `Transfer-Encoding: chunked` -> `HTTPBodyChunkedReader`
-                `Content-Length: N`            -> `HTTPBodyLimitedReader`
+                `Content-Length: N`            -> `HTTPBodyFixedLengthReader`
                 neither                         -> `HTTPBodyEmptyReader`
               (`HTTPBodyMissingReader` is the "inactive" sentinel used outside
               the `with` block; it is never returned by `_create_request_body()`.)
@@ -284,10 +327,19 @@ events are emitted on `self.events` for the caller to log (see
             def _create_request_body(self):
                 transfer_encoding = self._net_request_handler.headers.get("Transfer-Encoding", "")
                 if transfer_encoding.lower() == "chunked":
-                    return HTTPBodyChunkedReader(self._net_request_handler.rfile)
+                    # Only the per-chunk size is limited here; the total length of
+                    # a chunked body is deliberately unbounded.
+                    return HTTPBodyChunkedReader(
+                        self._net_request_handler.rfile,
+                        max_chunk_size=server.security_config['max_chunk_size'],
+                    )
                 content_length = self._net_request_handler.headers.get("Content-Length")
                 if content_length is not None:
-                    return HTTPBodyLimitedReader(self._net_request_handler.rfile, int(content_length))
+                    content_length = int(content_length)
+                    max_body_length = server.security_config['max_request_body_length']
+                    if max_body_length is not None and content_length > max_body_length:
+                        raise HTTP413(f'Request body too large (limit {max_body_length} bytes)')
+                    return HTTPBodyFixedLengthReader(self._net_request_handler.rfile, content_length)
                 return HTTPBodyEmptyReader()
             
             # unlink document if some error happened, or if we are done processing it
@@ -312,7 +364,7 @@ events are emitted on `self.events` for the caller to log (see
 
             This is part of the internal implementation, not used by the user directly.
             The user controls: 1. the `config` passed to the server, plus its config
-            keys and methods (e.g. `config['logging_enabled']`, stopping via `.server.shutdown()`);
+            keys and methods (e.g. `config['logging']`, stopping via `.server.shutdown()`);
             2. the per-request handlers (the endpoint table).
 
             A `BaseHTTPRequestHandler` subclass. `socketserver` instantiates it
@@ -353,6 +405,12 @@ events are emitted on `self.events` for the caller to log (see
 
             protocol_version = "HTTP/1.1" # super important, otherwise chunked encoding is not handled properly in modern browsers
 
+            # Socket read/write timeout in seconds (slowloris guard). None => no
+            # timeout (the pre-existing behavior); a value makes a slow
+            # connection raise TimeoutError, which BaseHTTPRequestHandler turns
+            # into a closed connection.
+            timeout = server.security_config['max_timeout']
+
             handler_id: str  # not used but can be used to separate requests - just part of design
             _request_body = None
 
@@ -364,6 +422,13 @@ events are emitted on `self.events` for the caller to log (see
             @property
             def request_body(self):
                 return self._request.file
+
+            def send_header(self, keyword, value):
+                # Unconditional header-injection guard: never emit a header line
+                # containing CR/LF, whatever branch produced it (webserve's own
+                # response rendering or a handler writing directly in is_done mode).
+                _assert_no_header_injection(keyword, value)
+                super().send_header(keyword, value)
 
             def handle_request(self):
                 """Handle one HTTP request on this connection.
@@ -396,6 +461,8 @@ events are emitted on `self.events` for the caller to log (see
                 send_body = True if not (method=='HEAD') else False
                 try:
 
+                    _validate_request(self.raw_requestline, self.headers, server.security_config)
+
                     path = urlparse(self.path).path
                     renderer = get_matching_endpoint(path,endpoints) or make_raise_err_404_not_found(path)
                     assert callable(renderer), 'Webserve: Whoops, renderer returned from get_matching_endpoint() must be callable'
@@ -412,9 +479,11 @@ events are emitted on `self.events` for the caller to log (see
 
                     elif response.is_stream:
                         # support for "streamed" mode, implemented as chunked-encoding; 
-                        # unlike "limited", does not set content-length, and implements certain
+                        # unlike "fixed length framing", does not set content-length, and implements certain
                         # protocol for specifying chunk lengths
                         body_encoding = response.body_text_encoding or default_body_encoding
+                        for header_name, header_value in response.headers:
+                            _assert_no_header_injection(header_name, header_value)
                         self.send_response(response.status_code)
                         if not response.has_header('Cache-control'):
                             self.send_header( 'Cache-control',       'no-cache',    )
@@ -444,7 +513,7 @@ events are emitted on `self.events` for the caller to log (see
                         return
 
                     else:
-                        # ok, not "streamed" - it means "limited" - we normally set content-length
+                        # ok, not "streamed" - it means "fixed length framing" - we normally set content-length
                         body_encoding = response.body_text_encoding or default_body_encoding
 
                         if not response.content_type:
@@ -458,6 +527,8 @@ events are emitted on `self.events` for the caller to log (see
                         elif not response.is_binary:
                             response.body = response.body.encode(body_encoding)
 
+                        for header_name, header_value in response.headers:
+                            _assert_no_header_injection(header_name, header_value)
                         self.send_response(response.status_code)
                         for header_name, header_value in response.headers:
                             self.send_header(header_name, header_value)
@@ -471,73 +542,60 @@ events are emitted on `self.events` for the caller to log (see
                         if send_body:
                             self.wfile.write(response.body)
 
-                except (HTTP404,HTTP403) as e:
-                    statuscode = 503
-                    if isinstance(e,HTTP404):
-                        statuscode = 404
-                    if isinstance(e,HTTP403):
-                        statuscode = 403
-                    content_type = 'text/html' if not (self.headers.get("Accept",None) == "application/json") else 'application/json'
-                    if not content_type:
-                        content_type = 'text/html'
+                except (HTTP404,HTTP403,HTTP400,HTTP413,HTTP414,HTTP431) as e:
+                    # an alternative way to return http 404/403/400/413/414/431 - other
+                    # than just returning WebResponse with http 4xx status, a raised exception 
+                    # of these classes can be raised
+                    statuscode = _http_status_for_exception(e)
+                    # A 400/413/414/431 means the request framing/limits were violated, so
+                    # there may be unread body bytes we cannot reliably skip;
+                    # close the connection instead of trying to keep-alive.
+                    if statuscode in (400, 413, 414, 431):
+                        self.close_connection = True
+                    # A registered status-code renderer may override the body and,
+                    # for binary responses, the content type.
+                    content_type = 'application/json' if self.headers.get("Accept") == "application/json" else 'text/html'
                     body_encoding = default_body_encoding
                     content = f'{e}'.encode(body_encoding)
-                    renderer: Callable | None = endpoints.get(statuscode,None)
-                    
+                    is_binary = False
+                    renderer: Callable | None = endpoints.get(statuscode, None)
+
                     if renderer and callable(renderer) and send_body:
                         event_data = {'msg': e}
                         response: WebResponse = WebResponse.coerce(renderer(self, event_data))
                         body_encoding = response.body_text_encoding or default_body_encoding
                         content = response.body
-                        if not response.is_binary:
+                        is_binary = response.is_binary
+                        if not is_binary:
                             content = content.encode(body_encoding)
-                            self.send_header(f"Content-type", f"{content_type}; charset={body_encoding}")
+                        elif response.content_type:
+                            content_type = response.content_type
+
                     self.send_response(statuscode)
-                    self.send_header('Content-length',str(len(content)))
+                    if is_binary:
+                        self.send_header('Content-type', content_type)
+                    else:
+                        self.send_header('Content-type', f'{content_type}; charset={body_encoding}')
+                    self.send_header('Content-length', str(len(content)))
                     self.end_headers()
                     if send_body:
                         self.wfile.write(content)
                 except Exception as e:
                     self.send_response(503)
                     body_encoding = default_body_encoding
-                    self.send_header(f"Content-type", f"text/plain; charset={body_encoding}")
+                    self.send_header('Content-type', f'text/plain; charset={body_encoding}')
                     body = b''
                     if send_body:
                         try:
-                            err = f'{e}'
-                            # err_html = html.escape(err)
-                            err_txt = err
-                            try:
-                                # # several more levels to capture stacktrace, format it, convert "red" colors to spans with color red... If anything fails, there is a fallback to simpler way to just show the message
-                                # err_full = Logger.make_err_fulltrace_message(e)
-                                # err_txt = f'{err_full}'
+                            if server.security_config['deliver_exception']:
                                 err_txt = f'{e}'
-                                # # err_html = '<br />'.join(html.escape(err_full).splitlines())
-                                # # COLOR_MARKERS = {
-                                # #     '@STDOUT_COLOR_RED@': '<span class="err-color-red" style="color: #990000;">',
-                                # #     '@STDOUT_COLOR_GREEN@': '<span class="err-color-green" style="color: #009900;">',
-                                # #     '@STDOUT_COLOR_RESET@': '</span>',
-                                # # }
-                                # # color_markers_re = re.compile("|".join(map(re.escape, COLOR_MARKERS)))
-                                # # err_html = color_markers_re.sub(lambda m: COLOR_MARKERS[m.group()], err_html)
-                                # # try:
-                                # #     err_html = sanitize_dom('err err-stacktrace-container',err_html) # wrap results one more time to make sure all tags are closed
-                                # # except Exception as ee:
-                                # #     server.logger.print_console_err_fulltrace(ee)
-                                # #     pass
-                            except Exception as ee:
-                                server._report_error(ee)
-                                pass
-                            # body = ("<html><body>"+err_html+"</body></html>").encode(body_encoding)
-                            body = f"{err_txt}".encode(body_encoding)
+                            else:
+                                err_txt = INTERNAL_ERROR_MESSAGE
+                            body = err_txt.encode(body_encoding)
                         except Exception as ee:
                             server._report_error(ee)
-                            # print fallback
-                            # err_html = "error processing request"
-                            err_txt = "error processing request"
-                            body = f"{err_txt}".encode(body_encoding)
-                            # body = ("<html><body>"+err_html+"</body></html>").encode(body_encoding)
-                    self.send_header('Content-length',str(len(body)))
+                            body = INTERNAL_ERROR_MESSAGE.encode(body_encoding)
+                    self.send_header('Content-length', str(len(body)))
                     self.end_headers()
                     server._report_error(e)
                     self.wfile.write(body)
