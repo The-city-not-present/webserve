@@ -19,6 +19,62 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: `config['error']` bucket replaces `security['deliver_exception']`
+
+- **Requested:** 2026-11-27
+- **Implemented:** 2026-11-27
+- **Where:** `src/webserver.py`, `src/helper_utility_funcs.py`, `src/common_defs.py`,
+  `src/helper_security_funcs.py`; `tests/test_webserve_error_config.py`.
+
+### What & why
+
+The single `security['deliver_exception']` switch (which only controlled whether
+the generic 503 body echoed the exception message) is replaced by an optional
+`config['error']` dict with three switches, resolved once by
+`_resolve_error_config`:
+
+- `show_handler_errors` (bool, default `True`) — deliver the error message in
+  the HTTP 503 response for an exception raised inside an endpoint handler
+  (renderer). `False` sends a fixed `INTERNAL_ERROR_MESSAGE`.
+- `show_any_errors` (bool, default `True`) — deliver the error message in the
+  HTTP 503 response for webserve's own (non-handler) exceptions. `False` sends
+  a fixed `INTERNAL_ERROR_MESSAGE`. It is also the master switch for handler
+  errors, which are delivered only when both it and `show_handler_errors` are on.
+- `show_errors_full_stacktrace` (bool, default `False`) — when a 503 message *is*
+  delivered, send the full traceback instead of the default `str(exception)`.
+
+The 404/403/400/413/414/431 status-code exceptions are treated as control flow,
+not errors: their (harmless) message is always delivered in the body, never
+gated by these switches and never as a stack trace.
+
+Precedence: `show_any_errors` is the master switch; `show_handler_errors` only
+gates the 503 (handler) branch. Defaults (`True`/`True`/`False`) reproduce the
+previous `deliver_exception=True` behavior exactly; the old
+`deliver_exception=False` becomes `{'show_handler_errors': False}`.
+
+Exceptions raised inside an endpoint handler (renderer) are wrapped in a new
+`ErrorWebserveHandlerCarriedError` (the original exception kept as `__cause__`),
+so the 503 branch can tell handler errors apart from webserve's own errors and
+gate them independently. A small pure formatter, `_make_error_body_text(e,
+include_stacktrace=False)`, turns the exception into the body text (`str(e)` by
+default, the full traceback when `show_errors_full_stacktrace` is on); the
+delivery decision itself lives inline in `handle_request`. The full traceback is
+still always reported server-side via the `error` event, whatever the
+client-side switches say. (`WebserveInternalError` is also renamed to
+`ErrorWebserveInternalError` across the module.)
+
+### Repeat
+
+1. Error-delivery switches live in `config['error']`, resolved via
+   `_resolve_error_config`; `handle_request` makes the delivery decision and
+   `_make_error_body_text` only formats the body.
+2. `config['security']` keeps only the request *limits*; error *delivery* is
+   `config['error']`.
+3. A handler error is marked with `ErrorWebserveHandlerCarriedError`; webserve's
+   own errors are left unwrapped so the two can be gated independently.
+
+---
+
 ## webserve: own test suite moved into the submodule
 
 - **Requested:** 2026-11-27
@@ -247,7 +303,7 @@ def _create_request_body(self):
    `None` = unlimited so existing callers keep their current behavior.
 2. Unconditional protocol guards (`_validate_request`,
    `_assert_no_header_injection`) raise `HTTP400`/`HTTP413`/`HTTP414`/`HTTP431`/
-   `WebserveInternalError` and are never gated behind config.
+   `ErrorWebserveInternalError` and are never gated behind config.
 3. New HTTP statuses are added as `HTTP<code>` exception classes in
    `common_defs.py` and mapped in `_http_status_for_exception`.
 

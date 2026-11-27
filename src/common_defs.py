@@ -4,9 +4,11 @@ from dataclasses import dataclass, field # for type annotations
 
 
 
-class WebserveInternalError(Exception):
-    """For errors"""
+class ErrorWebserveInternalError(Exception):
+    """For webserve-internal errors (bad config, header injection, ...)."""
 
+class ErrorWebserveHandlerCarriedError(Exception):
+    """For errors — carries an exception thrown within an endpoint handler."""
 
 
 class HTTP404(Exception):

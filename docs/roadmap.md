@@ -9,9 +9,20 @@ See roadmap-security.md here (implemented mitigations are listed at its bottom).
 Most security concerns are now enforceable through the optional
 `config['security']` bucket — `max_timeout`, `max_chunk_size`,
 `max_request_body_length`, `max_num_headers`, `max_request_line_size`,
-`max_header_size`, `max_headers_size`, `deliver_exception`. All numeric limits
-default to unset (unlimited), so a caller that sets nothing keeps the previous
-permissive behavior. See `maintenance-log.md` for the full entry.
+`max_header_size`, `max_headers_size`. All numeric limits default to unset
+(unlimited), so a caller that sets nothing keeps the previous permissive
+behavior. See `maintenance-log.md` for the full entry.
+
+## Error delivery (config)
+
+Whether an exception message is delivered in the 503 response body is controlled
+by the optional `config['error']` bucket — `show_handler_errors` (default
+`True`, an exception inside an endpoint handler), `show_any_errors` (default
+`True`, webserve's own exceptions; also the master switch for handler errors),
+and `show_errors_full_stacktrace` (default `False`, deliver the full traceback
+instead of `str(exception)`). The 404/403/400/413/414/431 status-code exceptions
+are control flow, not errors — their harmless message is always delivered.
+See `maintenance-log.md` for the full entry.
 
 ## Logging (config)
 
@@ -27,4 +38,4 @@ the full entry.
 Known concerns (accepted, not mitigated here):
 
 - __No `Host` validation / DNS-rebinding protection__ if bound to `0.0.0.0`. Default binds `localhost`, which largely neutralizes this.
-- __Unbounded log queue__ — the built-in console logger (`config['logging']['to_stdout']`) pushes into an unbounded `Queue`; its own worker drains it, so only a slow/stalled stdout consumer grows memory. Event emission is opt-in (`config['logging']['to_event_queue']`, default off).
+- __Unbounded log queue__ — emitted events, specifically on full network logging - please make sure it is drained with same pace as filled.

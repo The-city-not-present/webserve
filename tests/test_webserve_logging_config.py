@@ -2,7 +2,7 @@
 
 import pytest
 
-from ..src.common_defs import WebserveInternalError
+from ..src.common_defs import ErrorWebserveInternalError
 from ..src.webserver import Webserver, _resolve_logging_config
 
 
@@ -27,7 +27,7 @@ def test_logging_config_resolves_values():
 
 @pytest.mark.parametrize("bad", [{"to_stdout": "yes"}, {"to_event_queue": 1}, "not-a-dict"])
 def test_logging_config_rejects_invalid(bad):
-    with pytest.raises(WebserveInternalError):
+    with pytest.raises(ErrorWebserveInternalError):
         _resolve_logging_config(bad)
 
 

@@ -16,7 +16,7 @@ from ..src.common_defs import (
     HTTP413,
     HTTP414,
     HTTP431,
-    WebserveInternalError,
+    ErrorWebserveInternalError,
 )
 from ..src.helper_body_reader_proxy import (
     HTTPBodyChunkedReader,
@@ -40,7 +40,6 @@ def test_security_config_defaults_are_unset():
         "max_request_line_size": None,
         "max_header_size": None,
         "max_headers_size": None,
-        "deliver_exception": True,
     }
 
 
@@ -54,7 +53,6 @@ def test_security_config_resolves_and_casts_values():
             "max_request_line_size": 8192,
             "max_header_size": 16384,
             "max_headers_size": "65536",
-            "deliver_exception": False,
         }
     )
     assert resolved == {
@@ -65,7 +63,6 @@ def test_security_config_resolves_and_casts_values():
         "max_request_line_size": 8192,
         "max_header_size": 16384,
         "max_headers_size": 65536,
-        "deliver_exception": False,
     }
 
 
@@ -76,12 +73,11 @@ def test_security_config_resolves_and_casts_values():
         {"max_chunk_size": 0},
         {"max_chunk_size": -1},
         {"max_timeout": True},
-        {"deliver_exception": "yes"},
         "not-a-dict",
     ],
 )
 def test_security_config_rejects_invalid_values(bad_config):
-    with pytest.raises(WebserveInternalError):
+    with pytest.raises(ErrorWebserveInternalError):
         _resolve_security_config(bad_config)
 
 
@@ -96,7 +92,7 @@ def test_security_config_rejects_invalid_values(bad_config):
     ],
 )
 def test_header_injection_is_rejected(name, value):
-    with pytest.raises(WebserveInternalError):
+    with pytest.raises(ErrorWebserveInternalError):
         _assert_no_header_injection(name, value)
 
 

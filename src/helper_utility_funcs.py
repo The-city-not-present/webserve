@@ -4,10 +4,11 @@
 from collections.abc import Iterator, Iterable # for type annotations
 from typing import BinaryIO
 import sys # for error reporting
+import traceback # for building full stack traces in error response bodies
 
 
 from .common_defs import (
-    WebserveInternalError,
+    ErrorWebserveInternalError,
     HTTP400,
     HTTP403,
     HTTP404,
@@ -67,7 +68,7 @@ def as_chunks(
     elif isinstance(s, Iterable):
         yield from s
     else:
-        raise WebserveInternalError(f'Webserve: writing data to network request body as stream: can\'t recognize data type, unsupported type: {type(s).__name__}')
+        raise ErrorWebserveInternalError(f'Webserve: writing data to network request body as stream: can\'t recognize data type, unsupported type: {type(s).__name__}')
 
 
 def _http_status_for_exception(e):
@@ -115,21 +116,18 @@ def _resolve_security_config(config_security):
           field, measured as the ``Name: value`` line length.
         - ``max_headers_size`` (characters) — largest accepted total header
           section, measured as the sum of every header line plus its CRLF.
-        - ``deliver_exception`` (bool, default ``True``) — whether the generic
-          503 body echoes the exception message; when ``False`` a fixed generic
-          message is sent instead (the traceback is always logged server-side).
 
     Output:
     - a dict with those keys resolved; numeric limits are ``None`` (unlimited)
-      unless set, and ``deliver_exception`` defaults to ``True``.
+      unless set.
 
     Raises:
-    - WebserveInternalError on a non-dict bucket or a wrong-typed value.
+    - ErrorWebserveInternalError on a non-dict bucket or a wrong-typed value.
     """
     if config_security is None:
         config_security = {}
     if not isinstance(config_security, dict):
-        raise WebserveInternalError(
+        raise ErrorWebserveInternalError(
             f'Webserve: config["security"] must be a dict, got {type(config_security).__name__}'
         )
 
@@ -138,28 +136,20 @@ def _resolve_security_config(config_security):
         if value is None:
             return None
         if isinstance(value, bool):
-            raise WebserveInternalError(
+            raise ErrorWebserveInternalError(
                 f'Webserve: config["security"]["{name}"] must be a positive number, got {value!r}'
             )
         try:
             value = cast(value)
         except (TypeError, ValueError):
-            raise WebserveInternalError(
+            raise ErrorWebserveInternalError(
                 f'Webserve: config["security"]["{name}"] must be a positive number, got {value!r}'
             )
         if value <= 0:
-            raise WebserveInternalError(
+            raise ErrorWebserveInternalError(
                 f'Webserve: config["security"]["{name}"] must be a positive number, got {value}'
             )
         return value
-
-    def boolean(name, default):
-        value = config_security.get(name, default)
-        if isinstance(value, bool):
-            return value
-        raise WebserveInternalError(
-            f'Webserve: config["security"]["{name}"] must be a boolean, got {value!r}'
-        )
 
     return {
         'max_timeout': positive_number('max_timeout', float),
@@ -169,7 +159,6 @@ def _resolve_security_config(config_security):
         'max_request_line_size': positive_number('max_request_line_size', int),
         'max_header_size': positive_number('max_header_size', int),
         'max_headers_size': positive_number('max_headers_size', int),
-        'deliver_exception': boolean('deliver_exception', True),
     }
 
 
@@ -193,12 +182,12 @@ def _resolve_logging_config(config_logging):
       (default ``False``).
 
     Raises:
-    - WebserveInternalError on a non-dict bucket or a wrong-typed value.
+    - ErrorWebserveInternalError on a non-dict bucket or a wrong-typed value.
     """
     if config_logging is None:
         config_logging = {}
     if not isinstance(config_logging, dict):
-        raise WebserveInternalError(
+        raise ErrorWebserveInternalError(
             f'Webserve: config["logging"] must be a dict, got {type(config_logging).__name__}'
         )
 
@@ -206,7 +195,7 @@ def _resolve_logging_config(config_logging):
         value = config_logging.get(name, default)
         if isinstance(value, bool):
             return value
-        raise WebserveInternalError(
+        raise ErrorWebserveInternalError(
             f'Webserve: config["logging"]["{name}"] must be a boolean, got {value!r}'
         )
 
@@ -214,4 +203,76 @@ def _resolve_logging_config(config_logging):
         'to_stdout': boolean('to_stdout', True),
         'to_event_queue': boolean('to_event_queue', False),
     }
+
+
+def _resolve_error_config(config_error):
+    """Resolve and validate the ``config['error']`` bucket into a plain dict.
+
+    Input:
+    - config_error: the ``config['error']`` value (``None``, a dict, or
+      anything else). Recognized keys (all optional booleans):
+        - ``show_handler_errors`` (default ``True``) — deliver the error
+          message in the HTTP 503 response produced when an endpoint handler
+          (renderer) raises an exception; when ``False`` a fixed generic
+          ``INTERNAL_ERROR_MESSAGE`` is sent instead.
+        - ``show_any_errors`` (default ``True``) — deliver the error message in
+          the HTTP 503 response for webserve's own (non-handler) exceptions;
+          when ``False`` a fixed generic message is sent instead. It is also the
+          master switch for handler errors, which are delivered only when both
+          it and ``show_handler_errors`` are on.
+        - ``show_errors_full_stacktrace`` (default ``False``) — when a 503 error
+          message *is* delivered, send the full traceback instead of the
+          default ``str(exception)``.
+
+        The 404/403/400/413/414/431 status-code exceptions are control flow, not
+        errors: their (harmless) message is always delivered, without a stack
+        trace and without being gated by these switches.
+
+    Output:
+    - a dict with keys ``show_handler_errors`` (default ``True``),
+      ``show_any_errors`` (default ``True``) and
+      ``show_errors_full_stacktrace`` (default ``False``).
+
+    Raises:
+    - ErrorWebserveInternalError on a non-dict bucket or a wrong-typed value.
+    """
+    if config_error is None:
+        config_error = {}
+    if not isinstance(config_error, dict):
+        raise ErrorWebserveInternalError(
+            f'Webserve: config["error"] must be a dict, got {type(config_error).__name__}'
+        )
+
+    def boolean(name, default):
+        value = config_error.get(name, default)
+        if isinstance(value, bool):
+            return value
+        raise ErrorWebserveInternalError(
+            f'Webserve: config["error"]["{name}"] must be a boolean, got {value!r}'
+        )
+
+    return {
+        'show_handler_errors': boolean('show_handler_errors', True),
+        'show_any_errors': boolean('show_any_errors', True),
+        'show_errors_full_stacktrace': boolean('show_errors_full_stacktrace', False),
+    }
+
+
+def _make_error_body_text(e, include_stacktrace=False):
+    """Format an exception (or message) into the error response body text.
+
+    Input:
+    - e: the exception (or any value) to format.
+    - include_stacktrace: ``True`` to deliver the full traceback instead of the
+      default ``str(e)``.
+
+    Output:
+    - a str. Best-effort: if building the traceback fails (e.g. ``e`` is not an
+      exception), falls back to ``str(e)`` so a body is always produced.
+    """
+    try:
+        msg = f'{e}' if not include_stacktrace else ''.join(traceback.format_exception(e))
+    except Exception:
+        msg = f'{e}'  # fallback so a body is always produced
+    return msg
 

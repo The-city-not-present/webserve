@@ -6,7 +6,7 @@ validation (configurable size limits + the always-on request-smuggling guards).
 """
 
 from .common_defs import (
-    WebserveInternalError,
+    ErrorWebserveInternalError,
     HTTP400,
     HTTP414,
     HTTP431,
@@ -24,13 +24,13 @@ def _assert_no_header_injection(name, value):
     - None (raises on a violation).
 
     Raises:
-    - WebserveInternalError if the name or value contains CR or LF, which would
+    - ErrorWebserveInternalError if the name or value contains CR or LF, which would
       let a handler inject extra headers (or split the response).
     """
     for part in (name, value):
         text = f'{part}'
         if '\r' in text or '\n' in text:
-            raise WebserveInternalError(
+            raise ErrorWebserveInternalError(
                 f'Webserve: header contains CR/LF (header injection): {text!r}'
             )
 

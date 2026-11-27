@@ -13,7 +13,9 @@ and should return an object of pre-defined "WebResponse" format, or following a 
 (not necessarily an exact descendant of the "WebResponse" class defined in `common_defs`).
 
 An alternative way to return http 404/403/400/413 - raise the `HTTP404`/403/400/413 exceptions (defined in `common_defs`, imported here).
-Or, just return WebResponse with http status 4xx.
+Or, just return WebResponse with http status 4xx. If raised, they are not treated as errors
+and not subject to error reporting config - they are a shorthand way to return http 4xx, and
+error text becomes returned text directly.
 
 The "connection" is an abstraction to retain some objects between requests within the same TCP connection.
 """
@@ -24,13 +26,14 @@ from urllib.parse import urlparse # for finding handler for the endpoint - we ne
 from collections.abc import Callable # for type annotations
 from socketserver import BaseRequestHandler # for type annotations
 
-import uuid
+import uuid # for making ids assigned to requests and/or connections - not entirely necessary
 
-import traceback
+import traceback # for server-side error event logging (not used to deliver over the network)
 
 
 from .common_defs import (
-    WebserveInternalError,
+    ErrorWebserveInternalError,
+    ErrorWebserveHandlerCarriedError,
     WebResponse,
     HTTP403,
     HTTP404,
@@ -45,6 +48,8 @@ from .helper_utility_funcs import (
     _http_status_for_exception,
     _resolve_logging_config,
     _resolve_security_config,
+    _resolve_error_config,
+    _make_error_body_text,
 )
 
 from .helper_security_funcs import (
@@ -83,13 +88,14 @@ ServerClass = Callable[
 default_body_encoding = 'utf-8'
 
 
-# Message sent to the client for a 503 when `security['deliver_exception']` is off.
+# Message sent to the client for a 503 when the error message is not delivered
+# (see the `config['error']` switches `show_handler_errors` / `show_any_errors`).
 INTERNAL_ERROR_MESSAGE = 'Internal server error'
 
 
 class Webserver:
     """Usage:
-1. set base properties in the config object - http port, host, protocol, plus the ``is_threading`` flag and the ``security`` / ``logging`` buckets (all config keys)
+1. set base properties in the config object - http port, host, protocol, plus the ``is_threading`` flag and the ``security`` / ``logging`` / ``error`` buckets (all config keys)
 2. assign handlers per endpoint, as a dict (keys are either strings or regexs)
 3. call run()
 
@@ -111,12 +117,14 @@ config['security']['max_num_headers'] = 100
 config['security']['max_request_line_size'] = 8192 # request line size
 config['security']['max_header_size'] = 16384 # constraint for each header
 config['security']['max_headers_size'] = 65536 # overall size of header section
-config['security']['deliver_exception'] = False
 config['is_threading'] = True
-config['logging'] = {
-    'to_stdout': True,
-    'to_event_queue': False, # warning: if setting to true, ensure queue is consumed, to not hit memory issues
-}
+config['logging'] = {}
+config['logging']['to_stdout'] = True
+config['logging']['to_event_queue'] = False # warning: if setting to true, ensure queue is consumed, to not hit memory issues
+config['error'] = {}
+config['error']['show_handler_errors'] = True
+config['error']['show_any_errors'] = True
+config['error']['show_errors_full_stacktrace'] = False
 server = Webserver(config)
 server.assign_handlers(endpoints)
 server.run()
@@ -144,8 +152,17 @@ endpoints should be a dict:
   - `config['security']` (optional dict): a bucket of security restrictions
     (max timeout, max chunk size, max Content-Length request-body length, max
     header count / single-header size / header-section size, max request-line
-    size, and whether the 503 body echoes an exception message). All numeric
-    limits default to unset (unlimited); see `_resolve_security_config`.
+    size). All numeric limits default to unset (unlimited); see
+    `_resolve_security_config`.
+  - `config['error']` (optional dict): a bucket of error-delivery switches for
+    the 503 response — `show_handler_errors` (default `True`, deliver the
+    message for an exception inside an endpoint handler), `show_any_errors`
+    (default `True`, deliver the message for webserve's own exceptions; also the
+    master switch for handler errors) and `show_errors_full_stacktrace`
+    (default `False`, deliver the full traceback instead of `str(exception)`).
+    The 404/403/400/413/414/431 status-code exceptions are control flow, not
+    errors: their harmless message is always delivered, without a stack trace.
+    See `_resolve_error_config`.
   - `config['logging']` (optional dict): two switches — `to_stdout` (default
     `True`) for the built-in console logger, and `to_event_queue` (default
     `False`) for emitting structured events to subscribers. ⚠ Warning: when
@@ -182,7 +199,7 @@ Input / prerequisites
 Required before `run()` can start:
 - `config['http_host']` — bind address (e.g. `'localhost'`).
 - `config['http_port']` — port; parsed with `int()` in `run()` (a
-  non-numeric value raises `WebserveInternalError`).
+  non-numeric value raises `ErrorWebserveInternalError`).
 - `config['is_threading']` (default `True`) — `True` selects
   `ThreadingHTTPServer` (one thread per connection, `daemon_threads=True`);
   `False` selects the single-threaded `HTTPServer`. This is a boolean switch
@@ -195,9 +212,12 @@ Required before `run()` can start:
 - `config['security']` (optional) — a dict of security restrictions (see
   `_resolve_security_config`): `max_timeout`, `max_chunk_size`,
   `max_request_body_length` (Content-Length bodies only), `max_num_headers`,
-  `max_request_line_size`, `max_header_size`, `max_headers_size`,
-  `deliver_exception`. Numeric limits default to unset (unlimited);
-  `deliver_exception` defaults to `True`.
+  `max_request_line_size`, `max_header_size`, `max_headers_size`. Numeric
+  limits default to unset (unlimited).
+- `config['error']` (optional) — a dict of error-delivery switches (see
+  `_resolve_error_config`): `show_handler_errors` (default `True`),
+  `show_any_errors` (default `True`), `show_errors_full_stacktrace`
+  (default `False`).
 - `endpoints` — the route table, registered via `assign_handlers()`.
 
 Not passed through:
@@ -221,6 +241,7 @@ enabled) for the caller to log.
         self.port = config.get("http_port")
         self._is_threading_server = config.get("is_threading", True)
         self.security_config = _resolve_security_config(config.get("security"))
+        self.error_config = _resolve_error_config(config.get("error"))
         self.logging_config = _resolve_logging_config(config.get("logging"))
         self.events = WebserveEvents()
         self.logger = Logger(self.config, enabled=self.logging_config['to_stdout'])
@@ -246,7 +267,7 @@ enabled) for the caller to log.
         try:
             self.port = int(self.port)
         except Exception as e:
-            raise WebserveInternalError(f'Webserve: Can\'t parse port param: {self.port}') from e
+            raise ErrorWebserveInternalError(f'Webserve: Can\'t parse port param: {self.port}') from e
         cls: ServerClass = HTTPServer
         if self._is_threading_server:
             cls = ThreadingHTTPServer
@@ -460,126 +481,141 @@ enabled) for the caller to log.
                 method = self.command
                 send_body = True if not (method=='HEAD') else False
                 try:
+                    try:
 
-                    _validate_request(self.raw_requestline, self.headers, server.security_config)
+                        _validate_request(self.raw_requestline, self.headers, server.security_config)
 
-                    path = urlparse(self.path).path
-                    renderer = get_matching_endpoint(path,endpoints) or make_raise_err_404_not_found(path)
-                    assert callable(renderer), 'Webserve: Whoops, renderer returned from get_matching_endpoint() must be callable'
+                        path = urlparse(self.path).path
+                        renderer = get_matching_endpoint(path,endpoints) or make_raise_err_404_not_found(path)
+                        assert callable(renderer), 'Webserve: Whoops, renderer returned from get_matching_endpoint() must be callable'
 
-                    event_data = {}
-                    with self._request:
-                        response: WebResponse = WebResponse.coerce(renderer(self, event_data))
+                        event_data = {}
+                        with self._request:
+                            try:
+                                response: WebResponse = WebResponse.coerce(renderer(self, event_data))
+                            except (HTTP404, HTTP403, HTTP400, HTTP413, HTTP414, HTTP431):
+                                raise
+                            except Exception as e:
+                                raise ErrorWebserveHandlerCarriedError(f'{e}') from e
 
-                    if response.is_done:
-                        # if all necessary headers and body were already sent within the
-                        # user-defined handler, stored in endpoints dict - the renderer
-                        # receives the handler instance and can send what is needed directly
-                        return
+                        if response.is_done:
+                            # if all necessary headers and body were already sent within the
+                            # user-defined handler, stored in endpoints dict - the renderer
+                            # receives the handler instance and can send what is needed directly
+                            return
 
-                    elif response.is_stream:
-                        # support for "streamed" mode, implemented as chunked-encoding; 
-                        # unlike "fixed length framing", does not set content-length, and implements certain
-                        # protocol for specifying chunk lengths
-                        body_encoding = response.body_text_encoding or default_body_encoding
-                        for header_name, header_value in response.headers:
-                            _assert_no_header_injection(header_name, header_value)
-                        self.send_response(response.status_code)
-                        if not response.has_header('Cache-control'):
-                            self.send_header( 'Cache-control',       'no-cache',    )
-                        if not response.has_header('Connection'):
-                            self.send_header( 'Connection',          'keep-alive',  )
-                        if not response.has_header('Transfer-Encoding'):
-                            self.send_header( 'Transfer-Encoding',   'chunked',     )
-                        for header_name, header_value in response.headers:
-                            self.send_header(header_name, header_value)
-                        if not response.has_header('Content-type'):
-                            if response.is_binary:
-                                self.send_header(f"Content-type", f"{response.content_type}")
-                            else:
-                                self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
-                        self.end_headers()
-                        for chunk in as_chunks(response.body, options=response.options):
-                            if not response.is_binary:
-                                chunk = chunk.encode(body_encoding)
-                            size_hex = f'{len(chunk):X}'.encode('ascii')
-                            self.wfile.write(size_hex + b'\r\n')
-                            self.wfile.write(chunk)
-                            self.wfile.write(b'\r\n')
+                        elif response.is_stream:
+                            # support for "streamed" mode, implemented as chunked-encoding; 
+                            # unlike "fixed length framing", does not set content-length, and implements certain
+                            # protocol for specifying chunk lengths
+                            body_encoding = response.body_text_encoding or default_body_encoding
+                            for header_name, header_value in response.headers:
+                                _assert_no_header_injection(header_name, header_value)
+                            self.send_response(response.status_code)
+                            if not response.has_header('Cache-control'):
+                                self.send_header( 'Cache-control',       'no-cache',    )
+                            if not response.has_header('Connection'):
+                                self.send_header( 'Connection',          'keep-alive',  )
+                            if not response.has_header('Transfer-Encoding'):
+                                self.send_header( 'Transfer-Encoding',   'chunked',     )
+                            for header_name, header_value in response.headers:
+                                self.send_header(header_name, header_value)
+                            if not response.has_header('Content-type'):
+                                if response.is_binary:
+                                    self.send_header(f"Content-type", f"{response.content_type}")
+                                else:
+                                    self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
+                            self.end_headers()
+                            for chunk in as_chunks(response.body, options=response.options):
+                                if not response.is_binary:
+                                    chunk = chunk.encode(body_encoding)
+                                size_hex = f'{len(chunk):X}'.encode('ascii')
+                                self.wfile.write(size_hex + b'\r\n')
+                                self.wfile.write(chunk)
+                                self.wfile.write(b'\r\n')
+                                self.wfile.flush()
+
+                            self.wfile.write(b'0\r\n\r\n')
                             self.wfile.flush()
+                            return
 
-                        self.wfile.write(b'0\r\n\r\n')
-                        self.wfile.flush()
-                        return
+                        else:
+                            # ok, not "streamed" - it means "fixed length framing" - we normally set content-length
+                            body_encoding = response.body_text_encoding or default_body_encoding
 
-                    else:
-                        # ok, not "streamed" - it means "fixed length framing" - we normally set content-length
-                        body_encoding = response.body_text_encoding or default_body_encoding
+                            if not response.content_type:
+                                response.content_type = 'text/html'
 
-                        if not response.content_type:
-                            response.content_type = 'text/html'
+                            if not response.status_code:
+                                response.status_code = 200
 
-                        if not response.status_code:
-                            response.status_code = 200
+                            if response.body is None:
+                                response.body = b''
+                            elif not response.is_binary:
+                                response.body = response.body.encode(body_encoding)
 
-                        if response.body is None:
-                            response.body = b''
-                        elif not response.is_binary:
-                            response.body = response.body.encode(body_encoding)
+                            for header_name, header_value in response.headers:
+                                _assert_no_header_injection(header_name, header_value)
+                            self.send_response(response.status_code)
+                            for header_name, header_value in response.headers:
+                                self.send_header(header_name, header_value)
+                            if not response.has_header('Content-type'):
+                                if response.is_binary:
+                                    self.send_header(f"Content-type", f"{response.content_type}")
+                                else:
+                                    self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
+                            self.send_header('Content-length',str(len(response.body)))
+                            self.end_headers()
+                            if send_body:
+                                self.wfile.write(response.body)
 
-                        for header_name, header_value in response.headers:
-                            _assert_no_header_injection(header_name, header_value)
-                        self.send_response(response.status_code)
-                        for header_name, header_value in response.headers:
-                            self.send_header(header_name, header_value)
-                        if not response.has_header('Content-type'):
-                            if response.is_binary:
-                                self.send_header(f"Content-type", f"{response.content_type}")
-                            else:
-                                self.send_header(f"Content-type", f"{response.content_type}; charset={body_encoding}")
-                        self.send_header('Content-length',str(len(response.body)))
+                    except (HTTP404,HTTP403,HTTP400,HTTP413,HTTP414,HTTP431) as e:
+                        # catch http 4xx statuses delivered through alternative way throwing an exception
+                        # of corresponding class - an alternative way to return http 404/403/400/413/414/431 - other
+                        # than just returning WebResponse with http 4xx status, a raised exception 
+                        # of these classes can be raised
+                        statuscode = _http_status_for_exception(e)
+                        # A 400/413/414/431 means the request framing/limits were violated, so
+                        # there may be unread body bytes we cannot reliably skip;
+                        # close the connection instead of trying to keep-alive.
+                        if statuscode in (400, 413, 414, 431):
+                            self.close_connection = True
+                        # A registered status-code renderer may override the body and,
+                        # for binary responses, the content type.
+                        content_type = 'application/json' if self.headers.get("Accept") == "application/json" else 'text/html'
+                        body_encoding = default_body_encoding
+                        # Special HTTP4xx exception classes are not meant to bring meaningful stack trace
+                        # That's why, we don't need to check if this was thrown from within handler or from unmatched endpoint
+                        # Error text should be harmless, and stack trace should not be included
+                        # They are not in fact "errors" - it's just a way to deliver 4xx status code and exit execution flow earlier
+                        content = f'{e}'.encode(body_encoding)
+                        is_binary = False
+                        renderer: Callable | None = endpoints.get(statuscode, None)
+
+                        if renderer and callable(renderer) and send_body:
+                            event_data = {'msg': e}
+                            try:
+                                response: WebResponse = WebResponse.coerce(renderer(self, event_data))
+                            except Exception as e:
+                                raise ErrorWebserveHandlerCarriedError(f'{e}') from e
+                            body_encoding = response.body_text_encoding or default_body_encoding
+                            content = response.body
+                            is_binary = response.is_binary
+                            if not is_binary:
+                                content = content.encode(body_encoding)
+                            elif response.content_type:
+                                content_type = response.content_type
+
+                        self.send_response(statuscode)
+                        if is_binary:
+                            self.send_header('Content-type', content_type)
+                        else:
+                            self.send_header('Content-type', f'{content_type}; charset={body_encoding}')
+                        self.send_header('Content-length', str(len(content)))
                         self.end_headers()
                         if send_body:
-                            self.wfile.write(response.body)
-
-                except (HTTP404,HTTP403,HTTP400,HTTP413,HTTP414,HTTP431) as e:
-                    # an alternative way to return http 404/403/400/413/414/431 - other
-                    # than just returning WebResponse with http 4xx status, a raised exception 
-                    # of these classes can be raised
-                    statuscode = _http_status_for_exception(e)
-                    # A 400/413/414/431 means the request framing/limits were violated, so
-                    # there may be unread body bytes we cannot reliably skip;
-                    # close the connection instead of trying to keep-alive.
-                    if statuscode in (400, 413, 414, 431):
-                        self.close_connection = True
-                    # A registered status-code renderer may override the body and,
-                    # for binary responses, the content type.
-                    content_type = 'application/json' if self.headers.get("Accept") == "application/json" else 'text/html'
-                    body_encoding = default_body_encoding
-                    content = f'{e}'.encode(body_encoding)
-                    is_binary = False
-                    renderer: Callable | None = endpoints.get(statuscode, None)
-
-                    if renderer and callable(renderer) and send_body:
-                        event_data = {'msg': e}
-                        response: WebResponse = WebResponse.coerce(renderer(self, event_data))
-                        body_encoding = response.body_text_encoding or default_body_encoding
-                        content = response.body
-                        is_binary = response.is_binary
-                        if not is_binary:
-                            content = content.encode(body_encoding)
-                        elif response.content_type:
-                            content_type = response.content_type
-
-                    self.send_response(statuscode)
-                    if is_binary:
-                        self.send_header('Content-type', content_type)
-                    else:
-                        self.send_header('Content-type', f'{content_type}; charset={body_encoding}')
-                    self.send_header('Content-length', str(len(content)))
-                    self.end_headers()
-                    if send_body:
-                        self.wfile.write(content)
+                            self.wfile.write(content)
+                        
                 except Exception as e:
                     self.send_response(503)
                     body_encoding = default_body_encoding
@@ -587,10 +623,17 @@ enabled) for the caller to log.
                     body = b''
                     if send_body:
                         try:
-                            if server.security_config['deliver_exception']:
-                                err_txt = f'{e}'
-                            else:
-                                err_txt = INTERNAL_ERROR_MESSAGE
+                            body_text = e
+                            err_is_handler_error = isinstance(e,ErrorWebserveHandlerCarriedError)
+                            if err_is_handler_error:
+                                body_text = e.__cause__
+                            err_should_deliver = server.error_config['show_any_errors'] and (not err_is_handler_error or server.error_config['show_handler_errors'])
+                            if not err_should_deliver:
+                                body_text = INTERNAL_ERROR_MESSAGE
+                            err_txt = _make_error_body_text(
+                                body_text,
+                                include_stacktrace = server.error_config['show_errors_full_stacktrace'],
+                            )
                             body = err_txt.encode(body_encoding)
                         except Exception as ee:
                             server._report_error(ee)

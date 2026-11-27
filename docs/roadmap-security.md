@@ -2,15 +2,13 @@
 
 ## Review for security concerns
 
-Plan
-
-I've completed a full read of the webserve engine, the request/body readers, routing, asset serving, and the app entry point, and confirmed the runtime attack surface (no dangerous sinks reachable). Here's the assessment.
+As a result of full read of the webserve engine, the request/body readers, routing, asset serving, and the app entry point - confirmed the runtime attack surface (no dangerous sinks reachable). Here's the assessment.
 
 ### Bottom line up front
 
 The good news: __there is essentially no remote-code-execution, data-theft, or privilege-escalation surface.__ Every page/asset is static and embedded in the bundle; request handling never reaches `eval`/`exec`/`subprocess`/`os.system`/`pickle`/`yaml.load`, never writes to the filesystem, and never touches a database. So even without Docker, "something going wrong" realistically means __availability (DoS) and minor information disclosure__, not "the box is owned." Running as a normal user caps the blast radius at that user's own process/resources.
 
-The bad news: the self-written engine has __several concrete, same-layer DoS bugs__, and a couple of them are not things a reverse proxy alone will reliably paper over (especially the chunked-body one).
+There were several same-layer DoS bugs. To address them , security constraints (configurable) were added.
 
 ---
 
@@ -86,8 +84,9 @@ There is __no path to root, no host-file mutation, no data theft__ — because t
 
 ## Implemented mitigations (2026-11-27)
 
-The following concerns are now addressed in code via an optional
-`config['security']` bucket (see the `maintenance-log.md` entry for details):
+The following concerns are now addressed in code via the optional
+`config['security']` and `config['error']` buckets (see the
+`maintenance-log.md` entry for details):
 
 - **#1 slowloris / no timeout** — `security['max_timeout']` (seconds) sets the
   per-connection socket timeout; a slow connection is dropped by
@@ -98,10 +97,15 @@ The following concerns are now addressed in code via an optional
 - **#3 no maximum request-body size** — `security['max_request_body_length']`
   (bytes) caps a `Content-Length` request body. Chunked bodies are deliberately
   unbounded in total length (each chunk is still capped by `max_chunk_size`).
-- **#4 info disclosure via error messages** — `security['deliver_exception']`
-  (default `True`) controls whether the generic 503 body echoes the exception
-  message; `False` sends a fixed "Internal server error". The full traceback is
-  always logged server-side via the `error` event.
+- **#4 info disclosure via error messages** — the `config['error']` bucket
+  controls the 503 body: `show_handler_errors` (default `True`, an exception in
+  an endpoint handler), `show_any_errors` (default `True`, webserve's own
+  exceptions — also the master switch for handler errors), and
+  `show_errors_full_stacktrace` (default `False`, send the full traceback
+  instead of `str(exception)`). The 404/403/400/413/414/431 status-code
+  exceptions are control flow, not errors: their harmless message is always
+  delivered (never a stack trace). The full traceback is always logged
+  server-side via the `error` event.
 - **#5 404/403 omit Content-Type** — the 404/403 (and new 400/413/414/431) branch
   always sends `Content-Type`.
 - **#6 request-smuggling guards** — unconditional: conflicting/duplicate
