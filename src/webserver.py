@@ -76,7 +76,7 @@ default_body_encoding = 'utf-8'
 
 class Webserver:
     """Usage:
-1. set base properties in the config object - http port, host, protocol (multithreaded mode and logging are constructor args, not config keys)
+1. set base properties in the config object - http port, host, protocol, plus the ``is_threading`` and ``logging_enabled`` flags (all config keys)
 2. assign handlers per endpoint, as a dict (keys are either strings or regexs)
 3. call run()
 
@@ -91,7 +91,10 @@ if not config.get('http_address'):
     config['http_address'] = (
         f'{config["http_protocol"]}://'
         f'{config["http_host"]}:{config["http_port"]}'
-server = Webserver(config, is_threading=True|False) # a wrapper around python http.server - no flask or django
+    )
+config['is_threading'] = True
+config['logging_enabled'] = True
+server = Webserver(config) # a wrapper around python http.server - no flask or django
 server.assign_handlers(endpoints)
 server.run()
 
@@ -115,7 +118,7 @@ endpoints should be a dict:
   Or, you can do all outputs to the instance of BaseHTTPRequestHandler you received directly, and return WebResponse with is_done=True flag.
 
   Webserver exposes:
-  - `logging_enabled` (constructor arg, default True): when False, the built-in
+  - `config['logging_enabled']` (default True): when False, the built-in
     console logging is disabled and webserve only emits events.
   - `events` (a WebserveEvents): subscribe `listener(event_name, payload)` to
     receive `webserver_start`, `webserver_stop`, `request`, and `error` events,
@@ -128,10 +131,9 @@ Layer 1: Server — life cycle, inputs, outcome
 
 Life cycle
 ----------
-1. Constructed once by the caller with a `config` dict plus `is_threading` and
-   `logging_enabled` constructor flags (these are NOT config keys).
-   "config" stores the basic server properties - port, host, protocol, etc.
-   (It is not forwarded to endpoint handlers.)
+1. Constructed once by the caller with a single `config` dict. "config" stores
+   the basic server properties - port, host, protocol, and the `is_threading` /
+   `logging_enabled` flags. (It is not forwarded to endpoint handlers.)
 2. `assign_handlers(endpoints)` registers the route table (callable once or
    several times; later entries are merged over earlier ones).
 3. `run()` parses the port, builds the `HTTPServer` (or `ThreadingHTTPServer`),
@@ -149,11 +151,11 @@ Required before `run()` can start:
 - `config['http_host']` — bind address (e.g. `'localhost'`).
 - `config['http_port']` — port; parsed with `int()` in `run()` (a
   non-numeric value raises `WebserveInternalError`).
-- `is_threading` (constructor arg, default `True`) — `True` selects
+- `config['is_threading']` (default `True`) — `True` selects
   `ThreadingHTTPServer` (one thread per connection, `daemon_threads=True`);
   `False` selects the single-threaded `HTTPServer`. This is a boolean switch
   only — there is no thread-count knob.
-- `logging_enabled` (constructor arg, default `True`) — `False` disables the
+- `config['logging_enabled']` (default `True`) — `False` disables the
   built-in console logger so webserve only emits events.
 - `endpoints` — the route table, registered via `assign_handlers()`.
 
@@ -171,15 +173,15 @@ events are emitted on `self.events` for the caller to log (see
 `logging_enabled`).
 """
 
-    def __init__(self, config, is_threading: bool = True, logging_enabled: bool = True):
+    def __init__(self, config):
         self.endpoints = {}
         self.config = config
         self.bind_host = config.get("http_host")
         self.port = config.get("http_port")
-        self._is_threading_server = is_threading
-        self.logging_enabled = logging_enabled
+        self._is_threading_server = config.get("is_threading", True)
+        self.logging_enabled = config.get("logging_enabled", True)
         self.events = WebserveEvents()
-        self.logger = Logger(self.config, enabled=logging_enabled)
+        self.logger = Logger(self.config, enabled=self.logging_enabled)
         self._server = None
 
     def assign_handlers(self, endpoints: dict):
@@ -309,8 +311,8 @@ events are emitted on `self.events` for the caller to log (see
             """Layer 2: Connection — one accepted TCP connection.
 
             This is part of the internal implementation, not used by the user directly.
-            The user controls: 1. the `config` passed to the server, plus its constructor
-            flags and methods (e.g. `logging_enabled`, stopping via `.server.shutdown()`);
+            The user controls: 1. the `config` passed to the server, plus its config
+            keys and methods (e.g. `config['logging_enabled']`, stopping via `.server.shutdown()`);
             2. the per-request handlers (the endpoint table).
 
             A `BaseHTTPRequestHandler` subclass. `socketserver` instantiates it

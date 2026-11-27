@@ -19,6 +19,49 @@ Each entry is a section whose heading reads like a commit subject: it states the
 
 ---
 
+## webserve: single config argument; `is_threading` / `logging_enabled` are config keys
+
+- **Requested:** 2026-11-27
+- **Implemented:** 2026-11-27
+- **Where:** `src/webserver.py` (`__init__`) and its docstrings.
+
+### What & why
+
+`Webserver(config, is_threading=..., logging_enabled=...)` carried two constructor
+flags separate from the config. They are now config keys so the constructor takes a
+single argument — `Webserver(config)` — and a caller can hand webserve a small,
+purpose-scoped dict instead of its whole app config.
+
+### Input (before)
+
+```python
+def __init__(self, config, is_threading: bool = True, logging_enabled: bool = True):
+    ...
+    self._is_threading_server = is_threading
+    self.logging_enabled = logging_enabled
+    self.logger = Logger(self.config, enabled=logging_enabled)
+```
+
+### Output (after)
+
+```python
+def __init__(self, config):
+    ...
+    self._is_threading_server = config.get("is_threading", True)
+    self.logging_enabled = config.get("logging_enabled", True)
+    self.logger = Logger(self.config, enabled=self.logging_enabled)
+```
+
+### Repeat
+
+1. `config['is_threading']` (default `True`) and `config['logging_enabled']`
+   (default `True`) are plain config keys; there are no separate constructor args.
+2. Callers may build a minimal config dict (host/port/script_name/flags) instead
+   of passing their whole app config.
+
+---
+
+
 ## webserve: handlers receive `event_data`; app config bound as `app_data` by the caller
 
 - **Requested:** 2026-11-26
