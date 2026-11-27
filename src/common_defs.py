@@ -47,7 +47,7 @@ class WebResponse:
         return name_norm in header_names_norm
     
     @classmethod
-    def from_existing(cls, obj):
+    def coerce(cls, obj):
         return cls(**vars(obj))
 
 

@@ -38,11 +38,11 @@ webserve never passes `app_data`; the caller binds its config with
 
 ```python
 with self._request:
-    response: WebResponse = WebResponse.from_existing(renderer(self))
+    response: WebResponse = WebResponse.coerce(renderer(self))
 # ...
 renderer = endpoints.get(statuscode, None)
 if renderer and callable(renderer) and send_body:
-    response: WebResponse = WebResponse.from_existing(renderer(self, msg=e))
+    response: WebResponse = WebResponse.coerce(renderer(self, msg=e))
 ```
 
 ### Output (after)
@@ -50,12 +50,12 @@ if renderer and callable(renderer) and send_body:
 ```python
 event_data = {}
 with self._request:
-    response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+    response: WebResponse = WebResponse.coerce(renderer(self, event_data))
 # ...
 renderer = endpoints.get(statuscode, None)
 if renderer and callable(renderer) and send_body:
     event_data = {'msg': e}
-    response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+    response: WebResponse = WebResponse.coerce(renderer(self, event_data))
 ```
 
 ### Repeat
@@ -87,14 +87,14 @@ Callers that need app-level settings in handlers bind them with
 
 ```python
 with self._request:
-    response: WebResponse = WebResponse.from_existing(renderer(self, config=server.config))
+    response: WebResponse = WebResponse.coerce(renderer(self, config=server.config))
 ```
 
 ### Output (after)
 
 ```python
 with self._request:
-    response: WebResponse = WebResponse.from_existing(renderer(self))
+    response: WebResponse = WebResponse.coerce(renderer(self))
 ```
 
 ### Repeat

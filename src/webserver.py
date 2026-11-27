@@ -400,7 +400,7 @@ events are emitted on `self.events` for the caller to log (see
 
                     event_data = {}
                     with self._request:
-                        response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+                        response: WebResponse = WebResponse.coerce(renderer(self, event_data))
 
                     if response.is_done:
                         # if all necessary headers and body were already sent within the
@@ -484,7 +484,7 @@ events are emitted on `self.events` for the caller to log (see
                     
                     if renderer and callable(renderer) and send_body:
                         event_data = {'msg': e}
-                        response: WebResponse = WebResponse.from_existing(renderer(self, event_data))
+                        response: WebResponse = WebResponse.coerce(renderer(self, event_data))
                         body_encoding = response.body_text_encoding or default_body_encoding
                         content = response.body
                         if not response.is_binary:
